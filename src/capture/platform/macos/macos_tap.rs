@@ -45,7 +45,7 @@ pub(crate) fn discover_process_instances_native(
         return Err(crate::ProcessSetError::Unsupported);
     }
     Ok(observed_process_instances_from_sources(
-        discover_sources_native_observed(None),
+        discover_application_sources_native_observed(None),
     ))
 }
 
@@ -120,6 +120,11 @@ extern "C" {
     fn pks_exact_process_tap_available() -> i32;
     fn pks_process_start_time_ns_observed(process_id: i32, observer: *const NativeObserver) -> u64;
     fn pks_discover_sources_observed(
+        out: *mut RawSourceInfo,
+        max_count: i32,
+        observer: *const NativeObserver,
+    ) -> i32;
+    fn pks_discover_application_sources_observed(
         out: *mut RawSourceInfo,
         max_count: i32,
         observer: *const NativeObserver,
@@ -236,8 +241,43 @@ fn discover_sources_native_with_audit() -> Vec<AuditedCaptureSource> {
     discover_sources_native_observed(None)
 }
 
+pub(crate) fn discover_application_sources_native() -> Vec<CaptureSource> {
+    application_sources_from_observed(discover_application_sources_native_observed(None))
+}
+
+fn application_sources_from_observed(sources: Vec<AuditedCaptureSource>) -> Vec<CaptureSource> {
+    let mut seen = std::collections::HashSet::new();
+    sources
+        .into_iter()
+        .map(|observed| observed.source)
+        .filter(|source| source.stable_id.kind == SourceKind::Application)
+        .filter(|source| seen.insert((source.stable_id.clone(), source.process_id)))
+        .collect()
+}
+
 fn discover_sources_native_observed(
     reporter: Option<&NativeCallReporter>,
+) -> Vec<AuditedCaptureSource> {
+    discover_sources_with_inputs_native_observed(
+        reporter,
+        NativeDiscoveryScope::InputsAndApplications,
+    )
+}
+
+fn discover_application_sources_native_observed(
+    reporter: Option<&NativeCallReporter>,
+) -> Vec<AuditedCaptureSource> {
+    discover_sources_with_inputs_native_observed(reporter, NativeDiscoveryScope::ApplicationsOnly)
+}
+
+enum NativeDiscoveryScope {
+    ApplicationsOnly,
+    InputsAndApplications,
+}
+
+fn discover_sources_with_inputs_native_observed(
+    reporter: Option<&NativeCallReporter>,
+    scope: NativeDiscoveryScope,
 ) -> Vec<AuditedCaptureSource> {
     let observer = native_observer(reporter);
     const MAX: usize = 128;
@@ -248,8 +288,18 @@ fn discover_sources_native_observed(
         let mut v: Vec<RawSourceInfo> = Vec::with_capacity(MAX);
         std::ptr::write_bytes(v.as_mut_ptr(), 0, MAX);
         v.set_len(MAX);
-        let n =
-            pks_discover_sources_observed(v.as_mut_ptr(), MAX as i32, observer_pointer(&observer));
+        let n = match scope {
+            NativeDiscoveryScope::InputsAndApplications => pks_discover_sources_observed(
+                v.as_mut_ptr(),
+                MAX as i32,
+                observer_pointer(&observer),
+            ),
+            NativeDiscoveryScope::ApplicationsOnly => pks_discover_application_sources_observed(
+                v.as_mut_ptr(),
+                MAX as i32,
+                observer_pointer(&observer),
+            ),
+        };
         v.truncate(n.max(0) as usize);
         v
     };
@@ -669,10 +719,13 @@ fn capture_application_open_audit_for_process(
     process_id: u32,
     reporter: Option<&NativeCallReporter>,
 ) -> Result<ExactApplicationOpenAudit, LoopbackError> {
-    application_open_audit_for_process(&discover_sources_native_observed(reporter), process_id)
-        .ok_or_else(|| LoopbackError::SourceUnavailable {
-            stable_key: format!("pid:{process_id}"),
-        })
+    application_open_audit_for_process(
+        &discover_application_sources_native_observed(reporter),
+        process_id,
+    )
+    .ok_or_else(|| LoopbackError::SourceUnavailable {
+        stable_key: format!("pid:{process_id}"),
+    })
 }
 
 fn capture_exact_application_open_audit(
@@ -681,7 +734,7 @@ fn capture_exact_application_open_audit(
     reporter: Option<&NativeCallReporter>,
 ) -> Result<ExactApplicationOpenAudit, LoopbackError> {
     exact_application_open_audit(
-        &discover_sources_native_observed(reporter),
+        &discover_application_sources_native_observed(reporter),
         process_id,
         stable_id,
     )
@@ -694,7 +747,7 @@ fn capture_application_open_audits(
     selection: &ApplicationCaptureSelection,
     reporter: Option<&NativeCallReporter>,
 ) -> Result<Vec<ExactApplicationOpenAudit>, LoopbackError> {
-    let sources = discover_sources_native_observed(reporter);
+    let sources = discover_application_sources_native_observed(reporter);
     selection
         .process_ids
         .iter()
@@ -1119,7 +1172,7 @@ impl TapLoopbackSource {
             TapCaptureSelection::Exact(set) => {
                 let audits = exact_process_set_audits(
                     set,
-                    &discover_sources_native_observed(native_calls.as_ref()),
+                    &discover_application_sources_native_observed(native_calls.as_ref()),
                 )?;
                 let pids = set
                     .members()
@@ -1164,10 +1217,11 @@ impl TapLoopbackSource {
                     )
                 }
                 CaptureMode::ExactApplicationStable { stable_id } => {
-                    let sources = discover_sources_native_observed(native_calls.as_ref())
-                        .into_iter()
-                        .map(|audited| audited.source)
-                        .collect::<Vec<_>>();
+                    let sources =
+                        discover_application_sources_native_observed(native_calls.as_ref())
+                            .into_iter()
+                            .map(|audited| audited.source)
+                            .collect::<Vec<_>>();
                     let selected = select_stable_application_capture(&sources, stable_id)?;
                     let audits = capture_application_open_audits(&selected, native_calls.as_ref())?;
                     (
@@ -1177,10 +1231,11 @@ impl TapLoopbackSource {
                     )
                 }
                 CaptureMode::Application(application) => {
-                    let sources = discover_sources_native_observed(native_calls.as_ref())
-                        .into_iter()
-                        .map(|audited| audited.source)
-                        .collect::<Vec<_>>();
+                    let sources =
+                        discover_application_sources_native_observed(native_calls.as_ref())
+                            .into_iter()
+                            .map(|audited| audited.source)
+                            .collect::<Vec<_>>();
                     let selected = select_application_capture(&sources, application)?;
                     if std::env::var_os("PKS_TAP_DIAG").is_some() {
                         eprintln!(
@@ -1209,7 +1264,7 @@ impl TapLoopbackSource {
         let audit_result = match &selection {
             TapCaptureSelection::Exact(set) => exact_process_set_audits(
                 set,
-                &discover_sources_native_observed(tap.native_calls.as_ref()),
+                &discover_application_sources_native_observed(tap.native_calls.as_ref()),
             )
             .map(|_| ()),
             TapCaptureSelection::Legacy(_) => {
@@ -2117,6 +2172,61 @@ mod tests {
     };
     use crate::frame::Platform;
     use crate::timing::TimelineMapping;
+
+    #[test]
+    fn given_duplicate_native_rows_when_application_catalog_is_built_then_process_identity_is_unique(
+    ) {
+        let stable_id = StableSourceId::new(Platform::Macos, SourceKind::Application, "public.app");
+        let sources = super::application_sources_from_observed(vec![
+            audited_application(stable_id.clone(), 41, 100),
+            audited_application(stable_id.clone(), 41, 100),
+            audited_application(stable_id, 42, 200),
+        ]);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].process_id, Some(41));
+        assert_eq!(sources[1].process_id, Some(42));
+    }
+
+    #[test]
+    fn given_application_discovery_when_native_calls_are_observed_then_no_input_device_query_occurs(
+    ) {
+        use crate::capture::{NativeCallObservationState, NativeCallOperation};
+
+        let observations = NativeCallObservationState::new();
+        let reporter = observations.reporter().expect("one control reporter");
+        let sources = super::discover_application_sources_native_observed(Some(&reporter));
+        let snapshot = observations.snapshot();
+        let calls = snapshot.completed.iter().flatten().collect::<Vec<_>>();
+        assert!(calls
+            .iter()
+            .any(|call| call.operation == NativeCallOperation::ProcessListSize));
+        for call in &calls {
+            assert!(
+                matches!(
+                    call.operation,
+                    NativeCallOperation::ProcessListSize
+                        | NativeCallOperation::ProcessListData
+                        | NativeCallOperation::ProcessId
+                        | NativeCallOperation::ProcessBundleId
+                        | NativeCallOperation::ProcessRunningOutput
+                        | NativeCallOperation::ProcessStartTime
+                        | NativeCallOperation::ProcessName
+                        | NativeCallOperation::ApplicationLabel
+                ),
+                "application inventory queried a non-application operation: {:?}",
+                call.operation
+            );
+        }
+        assert!(snapshot.current.iter().all(Option::is_none));
+        assert!(sources
+            .iter()
+            .all(|source| source.source.stable_id.kind == SourceKind::Application));
+        println!(
+            "application-only native discovery: {} application rows, {} retained control-call observations",
+            sources.len(),
+            calls.len()
+        );
+    }
 
     fn audited_application(
         stable_id: StableSourceId,

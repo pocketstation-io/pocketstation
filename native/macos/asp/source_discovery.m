@@ -552,11 +552,26 @@ static int pks_append_input_devices(PksCaptureSourceInfo *out, int max, int writ
 int pks_discover_sources(PksCaptureSourceInfo *out, int max) {
     return pks_discover_sources_observed(out, max, NULL);
 }
+typedef enum {
+    PKS_DISCOVERY_APPLICATIONS_ONLY,
+    PKS_DISCOVERY_INPUTS_AND_APPLICATIONS,
+} PksDiscoveryScope;
+
+static int pks_discover_sources_with_inputs_observed(PksCaptureSourceInfo *out, int max, const PksNativeCallObserver *observer, PksDiscoveryScope scope);
+
 int pks_discover_sources_observed(PksCaptureSourceInfo *out, int max, const PksNativeCallObserver *observer) {
+    return pks_discover_sources_with_inputs_observed(out, max, observer, PKS_DISCOVERY_INPUTS_AND_APPLICATIONS);
+}
+
+int pks_discover_application_sources_observed(PksCaptureSourceInfo *out, int max, const PksNativeCallObserver *observer) {
+    return pks_discover_sources_with_inputs_observed(out, max, observer, PKS_DISCOVERY_APPLICATIONS_ONLY);
+}
+
+static int pks_discover_sources_with_inputs_observed(PksCaptureSourceInfo *out, int max, const PksNativeCallObserver *observer, PksDiscoveryScope scope) {
     if (!out || max <= 0) return 0;
 
     @autoreleasepool {
-        int written = pks_append_input_devices(out, max, 0, observer);
+        int written = scope == PKS_DISCOVERY_INPUTS_AND_APPLICATIONS ? pks_append_input_devices(out, max, 0, observer) : 0;
         AudioObjectPropertyAddress addr = {
             kAudioHardwarePropertyProcessObjectList,
             kAudioObjectPropertyScopeGlobal,
