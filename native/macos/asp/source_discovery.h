@@ -95,6 +95,8 @@ typedef enum {
     PKS_NATIVE_CALL_TAP_MUTE_BEHAVIOR = 43,
 } PksNativeCallOperation;
 int pks_discover_sources_observed(PksCaptureSourceInfo *, int, const PksNativeCallObserver *);
+// Application-only discovery never enumerates input devices.
+int pks_discover_application_sources_observed(PksCaptureSourceInfo *, int, const PksNativeCallObserver *);
 uint64_t pks_process_start_time_ns_observed(int32_t, const PksNativeCallObserver *);
 
 typedef struct PksProcessTapHandle PksProcessTapHandle;

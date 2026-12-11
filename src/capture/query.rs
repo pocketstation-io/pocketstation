@@ -53,6 +53,10 @@ pub struct LocalSourceProvider;
 
 impl SourceProvider for LocalSourceProvider {
     fn discover(&self, query: &SourceQuery) -> Vec<CaptureSource> {
+        #[cfg(all(target_os = "macos", feature = "coreaudio-capture"))]
+        if matches!(query, SourceQuery::ByKind(SourceKind::Application)) {
+            return super::platform::macos::macos_tap::discover_application_sources_native();
+        }
         resolve_query(query, &discover_sources())
     }
 }
