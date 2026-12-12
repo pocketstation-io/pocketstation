@@ -4,6 +4,18 @@ This page covers user-visible changes in the PocketStation 1.x release line.
 
 ## Unreleased
 
+## 1.1.18 — 2026-12-11
+
+Application-only discovery on macOS no longer enumerates microphone devices.
+This applies to `LocalSourceProvider::discover` with
+`SourceQuery::ByKind(SourceKind::Application)`, `discover_process_instances`,
+and source checks for selected-application capture. Broad `discover_sources`
+continues to include microphone inventory. Existing APIs and selected process
+identities are preserved; no migration is required.
+
+Upgrade with `cargo add pocketstation@=1.1.18`. This change does not add a new
+capture permission or extend the supported macOS capture versions.
+
 ## 1.1.17 — 2026-11-07
 
 - Discover Windows application audio across all active render outputs, including non-default routes. Repeated observations of the same process remain one source, with playing state preserved.
