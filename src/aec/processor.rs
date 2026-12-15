@@ -173,6 +173,13 @@ impl EchoProcessor {
             self.configuration.reference_channels
         };
         let (lineage, timing) = self.validate_input(&input, channels.count())?;
+        if let Some((peer, _)) = self.previous[1 - index] {
+            if peer.clock_id() != lineage.clock_id() || peer.session_id() != lineage.session_id() {
+                return Err(failure(
+                    "AEC inputs must share a Session and declared clock domain",
+                ));
+            }
+        }
         if let Some((last, last_time)) = self.previous[index] {
             let cadence_error = cadence_error_ns(
                 last_time.source_timestamp_ns().unwrap_or(0),
@@ -194,6 +201,20 @@ impl EchoProcessor {
             }
         }
         self.previous[index] = Some((lineage, timing));
+        // Render can start before capture. Feed real pre-roll to the engine
+        // before its 80 ms queue fills; the microphone holding limit must
+        // not turn an independently opening microphone into terminal failure.
+        // Keep ordinary pairing and the existing queue capacity unchanged.
+        if index == 1
+            && self.previous[0].is_none()
+            && self.reference.len() == self.configuration.capacity_frames()
+        {
+            let reference = self
+                .reference
+                .pop_front()
+                .ok_or_else(|| failure("missing queued pre-roll reference"))?;
+            self.analyze_reference(reference)?;
+        }
         let queue = if index == 0 {
             &mut self.microphone
         } else {
@@ -249,6 +270,13 @@ impl EchoProcessor {
             let Some(reference_ns) = self.last_render_time_ns else {
                 break;
             };
+            if reference_ns.saturating_sub(mt)
+                > u64::from(super::config::MAXIMUM_PENDING_AUDIO_MS) * 1_000_000
+            {
+                return Err(failure(
+                    "AEC reference begins beyond the bounded microphone startup interval",
+                ));
+            }
             let age_ns = mt.saturating_sub(reference_ns);
             if age_ns > u64::from(super::config::MAXIMUM_PENDING_AUDIO_MS) * 1_000_000 {
                 // Wait only within the existing bounded microphone queue. A
