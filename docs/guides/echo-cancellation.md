@@ -210,6 +210,12 @@ the actual microphone and reference source IDs after processing starts.
   Exhausting that frame limit fails the processor; it does not return raw samples
   labelled as cancelled audio. This is a retained-audio limit, not a wall-clock
   timeout when inputs stop arriving.
+- Playback can start before the microphone. At startup, a full 80 ms render
+  queue feeds its oldest actual playback frame to the engine before admitting
+  another. This preserves render pre-roll while the microphone opens, with the
+  same queue capacity. No microphone samples or replacement reference are
+  generated. The same-clock, reference-age and reference-lead checks still apply
+  when microphone audio arrives.
 - A reference start more than 80 ms ahead of a pending microphone frame fails
   explicitly. Once processing starts, a reference older than 80 ms holds pending
   microphone audio within the same 80 ms queue; exhaustion fails visibly.

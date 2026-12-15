@@ -121,7 +121,9 @@ fn submit_reference(reference: &AecSource, clean: &EchoCancelledAudio, frame: In
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let current = clean.observations();
-        if current.reference_queue_depth_frames > before.reference_queue_depth_frames {
+        if current.reference_queue_depth_frames > before.reference_queue_depth_frames
+            || current.analyzed_reference_frames_total > before.analyzed_reference_frames_total
+        {
             break;
         }
         assert_ne!(current.state, EchoCancellationState::Failed, "{current:?}");
@@ -131,6 +133,81 @@ fn submit_reference(reference: &AecSource, clean: &EchoCancelledAudio, frame: In
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn given_render_preroll_when_microphone_starts_later_then_all_microphone_frames_continue() {
+    let (mut reference, mut microphone, clean, mut running) = fixture();
+    // Six real render blocks precede the microphone. They are pre-roll, not
+    // unmatched capture that should exhaust the 80 ms microphone holding limit.
+    for index in 0..6 {
+        submit_reference(
+            &reference,
+            &clean,
+            InputFrame::new(
+                index,
+                CLOCK_EPOCH_NS + index * FRAME_DURATION_NS,
+                vec![0.0; FRAME_SAMPLES],
+            ),
+        );
+    }
+    for index in 6..46 {
+        let timestamp_ns = CLOCK_EPOCH_NS + index * FRAME_DURATION_NS;
+        submit_reference(
+            &reference,
+            &clean,
+            InputFrame::new(index, timestamp_ns, vec![0.0; FRAME_SAMPLES]),
+        );
+        microphone.send(InputFrame::new(
+            index - 6,
+            timestamp_ns + 7_000_000,
+            vec![0.05; FRAME_SAMPLES],
+        ));
+        receive_frame(&mut running, &clean, timestamp_ns + 7_000_000);
+    }
+    finish(&mut reference, &mut microphone, &clean, &mut running);
+    let observations = clean.observations();
+    assert_eq!(observations.processed_microphone_frames_total, 40);
+    assert_eq!(observations.analyzed_reference_frames_total, 46);
+    assert_eq!(observations.discarded_microphone_frames_total, 0);
+    assert_eq!(observations.discarded_reference_frames_total, 0);
+    assert_eq!(observations.resets_total, 0);
+}
+
+#[test]
+fn given_future_render_preroll_when_microphone_time_is_too_old_then_processing_is_refused() {
+    let (mut reference, mut microphone, clean, mut running) = fixture();
+    for index in 0..6 {
+        submit_reference(
+            &reference,
+            &clean,
+            InputFrame::new(
+                index,
+                CLOCK_EPOCH_NS + 120_000_000 + index * FRAME_DURATION_NS,
+                vec![0.0; FRAME_SAMPLES],
+            ),
+        );
+    }
+    microphone.send(InputFrame::new(
+        0,
+        CLOCK_EPOCH_NS,
+        vec![0.05; FRAME_SAMPLES],
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while clean.observations().state != EchoCancellationState::Failed {
+        assert!(Instant::now() < deadline, "{:?}", clean.observations());
+        thread::sleep(Duration::from_millis(1));
+    }
+    let observations = clean.observations();
+    assert_eq!(observations.processed_microphone_frames_total, 0);
+    assert!(observations
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("startup interval"));
+    microphone.close();
+    reference.close();
+    assert!(!running.stop().is_success());
 }
 
 fn finish(
