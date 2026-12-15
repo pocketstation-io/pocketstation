@@ -4,6 +4,17 @@ This page covers user-visible changes in the PocketStation 1.x release line.
 
 ## Unreleased
 
+## 1.1.19 — 2026-12-15
+
+With the optional `aec` feature, `Session::echo_cancel` can process playback
+that arrives before the microphone starts. Real playback pre-roll is analyzed
+within the existing bounded queue instead of exhausting the unmatched-input
+capacity before producing microphone audio. Peer clock checks and the 80 ms
+future-reference limit remain enforced.
+
+Public APIs, default features and capture permissions are unchanged. Upgrade
+with `cargo add pocketstation@=1.1.19`.
+
 ## 1.1.18 — 2026-12-11
 
 Application-only discovery on macOS no longer enumerates microphone devices.
