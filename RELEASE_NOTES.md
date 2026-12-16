@@ -4,6 +4,20 @@ This page covers user-visible changes in the PocketStation 1.x release line.
 
 ## Unreleased
 
+## 1.1.20 — 2026-12-16
+
+Microphone input on macOS now drains every accepted packet without requiring
+another callback. Retained packets no longer signal a false interruption that
+resets the reader. Genuine overflow still reports a discontinuity.
+
+Operator polling now consumes an already-ready response before enforcing the
+pending-response deadline. Multistem recording keeps up to 60 ordered frames
+per source, allowing short writer stalls without immediately dropping audio.
+
+The public Session API, capture permissions, source identity and opt-in AEC
+selection are unchanged. A stalled consumer can still lose audio. Inspect the
+per-source recording and processing observations when diagnosing interruptions.
+
 ## 1.1.19 — 2026-12-15
 
 With the optional `aec` feature, `Session::echo_cancel` can process playback
