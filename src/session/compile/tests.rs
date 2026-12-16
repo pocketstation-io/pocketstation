@@ -574,7 +574,7 @@ fn given_product_spec_when_compiled_then_six_independent_edges_are_planned() {
             .spec
             .requested
             .expect("explicit recorder route_settings");
-        assert_eq!(route_settings.jitter_budget_ms, Some(400));
+        assert_eq!(route_settings.jitter_budget_ms, Some(1_200));
         assert_eq!(route_settings.backpressure, BackpressurePolicy::DropNewest);
         assert_eq!(route_settings.loss, LossPolicy::DropAllowed);
         assert_eq!(route_settings.copy_policy, CopyPolicy::CopyToBranchPool);
@@ -586,9 +586,114 @@ fn given_product_spec_when_compiled_then_six_independent_edges_are_planned() {
                 .edge_buffer(edge.spec.id)
                 .expect("planned recorder buffer")
                 .capacity_frames,
-            20
+            60
         );
     }
+}
+
+#[test]
+fn given_recording_burst_when_live_consumers_drain_then_both_stems_keep_order_and_count_overflow() {
+    use crate::frame::{
+        AudioBufferPool, AudioFrame, ClockDomainId, FrameLineage, LineagedAudioFrame, SessionId,
+        SourceId, StemId, StreamId,
+    };
+    use crate::runtime::PlanEdgeRouter;
+
+    let (nodes, endpoints) = registries();
+    let compiled = SessionCompiler::new(&nodes, &endpoints)
+        .compile(product_spec())
+        .unwrap();
+    let (mut router, mut receivers) =
+        PlanEdgeRouter::new(&compiled.runtime_plan, &compiled.graph_ir).unwrap();
+    let mut tested = 0;
+    for edge in &compiled.graph_ir.edges {
+        let spec = &edge.spec;
+        let destination = compiled.graph_ir.node(spec.to.node).unwrap();
+        if destination.spec.type_id.as_str() != RECORDER_NODE_TYPE_ID {
+            continue;
+        }
+        tested += 1;
+        let source = SourceId(tested);
+        let channels = if compiled
+            .graph_ir
+            .node(spec.from.node)
+            .unwrap()
+            .spec
+            .type_id
+            .as_str()
+            == APPLICATION_SOURCE_NODE_TYPE_ID
+        {
+            2
+        } else {
+            1
+        };
+        let samples = vec![tested as f32; 960 * channels];
+        let pool = AudioBufferPool::new(2, samples.len());
+        // The largest observed stall filled 20 frames and refused another 31.
+        // Hold the writer for 60 frames, then force one explicit overflow.
+        for sequence in 0..=60 {
+            let now = sequence * 20_000_000;
+            let mut pcm = pool.acquire().unwrap();
+            pcm.try_copy_from_slice(&samples).unwrap();
+            let frame = LineagedAudioFrame::new(
+                AudioFrame::try_new(
+                    StreamId(tested),
+                    source,
+                    sequence,
+                    now,
+                    SampleSpec::new(48_000, channels as u8, SampleFormat::F32Interleaved),
+                    pcm,
+                )
+                .unwrap(),
+                FrameLineage {
+                    session_id: SessionId(42),
+                    source_id: source,
+                    stem_id: StemId(tested),
+                    clock_id: ClockDomainId(1),
+                    sequence_num: sequence,
+                    timestamp_start_ns: now,
+                    duration_ns: 20_000_000,
+                    source_generation: 1,
+                    discontinuity_epoch: 0,
+                    permission_epoch: 1,
+                },
+            )
+            .unwrap();
+            let delivered = router.dispatch_from(spec.from.node, &spec.from.port, frame, now);
+            let mut live = 0;
+            for rx in &mut receivers {
+                if rx.edge_id() != spec.id {
+                    if let Some(frame) = rx.recv_at(now) {
+                        assert_eq!(frame.source_id(), source);
+                        assert_eq!(frame.sequence_number(), sequence);
+                        live += 1;
+                    }
+                }
+            }
+            assert_eq!(live, 2);
+            assert_eq!(
+                delivered.dropped_edges,
+                u64::from(sequence == 60),
+                "sequence {sequence}"
+            );
+        }
+        let writer = receivers
+            .iter_mut()
+            .find(|rx| rx.edge_id() == spec.id)
+            .unwrap();
+        let counts = writer.observations();
+        assert_eq!(counts.queue_peak_frames, 60);
+        assert_eq!(counts.queue_full_drops_total, 1);
+        assert_eq!(counts.branch_pool_exhausted_drops_total, 0);
+        for sequence in 0..60 {
+            let frame = writer.recv_at(1_200_000_000).unwrap();
+            assert_eq!(frame.sequence_number(), sequence);
+            assert_eq!(frame.source_id(), source);
+            assert_eq!(frame.samples(), samples);
+        }
+        assert!(writer.try_recv().is_none());
+    }
+    assert_eq!(tested, 2);
 }
 
 #[test]

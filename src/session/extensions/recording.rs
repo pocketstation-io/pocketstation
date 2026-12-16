@@ -123,7 +123,10 @@ impl Session {
 
 fn multistem_recording_route_settings() -> crate::graph::RouteSettings {
     crate::graph::RouteSettings {
-        jitter_budget_ms: Some(400),
+        // At 20 ms, allow 60 queued frames per stem. Observed writer stalls
+        // spanned 51 frames. This reserves storage, never a playout delay.
+        // The planner still caps shorter cadences at the branch pool limit.
+        jitter_budget_ms: Some(1_200),
         backpressure: crate::graph::BackpressurePolicy::DropNewest,
         loss: crate::graph::LossPolicy::DropAllowed,
         copy_policy: crate::graph::CopyPolicy::CopyToBranchPool,
