@@ -27,6 +27,18 @@ Each call creates a separate route. Polled audio may saturate while recording
 continues, and recording may fail while another Connector continues. The final
 Session outcome reports each failure.
 
+Each multistem recording route requests 1,200 ms of buffer capacity. At the
+default 20 ms cadence this holds 60 frames per stem. Shorter cadences are
+limited to 63 queued frames because the receiver may still own one frame in
+the 64-slot pool. The writer consumes frames as soon as they arrive. A full
+queue still drops the newest frame and counts the loss on that route.
+
+Compare the recording destination's `queue_full_drops_total` and
+`sequence_discontinuities_total` with the stem's timestamp gaps. A sequence
+break can originate before the recorder even when its queue never filled.
+Increasing recording capacity cannot recover missing input samples or restart
+an interrupted microphone processor.
+
 ## Understand the delivery settings
 
 `RouteSettings` contains two decisions:
