@@ -22,8 +22,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SupportedBufferSize};
 use rtrb::PushError;
 
-const QUEUE_CAPACITY_FRAMES: usize = 8;
-const POOL_CAPACITY_FRAMES: usize = QUEUE_CAPACITY_FRAMES + 2;
+mod dispatch;
+use dispatch::{InputDispatch, NativeInputPacket};
+
+const POOL_CAPACITY_FRAMES: usize = 10;
 const FALLBACK_MAX_CALLBACK_DURATION_MS: u32 = 200;
 const CPAL_ERROR_CLASS_CAPACITY: usize = 32;
 
@@ -75,28 +77,6 @@ fn require_microphone_permission(permission: PermissionObservation) -> Result<()
 struct InputCaptureTimestamp {
     timestamp_ns: u64,
     epoch_clamped: bool,
-}
-
-struct NativeInputPacket {
-    storage: Box<[u8]>,
-    length_bytes: usize,
-    timestamp_ns: u64,
-    starts_after_discontinuity: bool,
-}
-
-impl NativeInputPacket {
-    fn new(capacity_bytes: usize) -> Self {
-        Self {
-            storage: vec![0; capacity_bytes].into_boxed_slice(),
-            length_bytes: 0,
-            timestamp_ns: 1,
-            starts_after_discontinuity: false,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.storage[..self.length_bytes]
-    }
 }
 
 fn input_capture_timestamp(
@@ -264,64 +244,25 @@ impl MacosInputSource {
         );
         let frame_pool =
             AudioBufferPool::new(POOL_CAPACITY_FRAMES, frame_normalizer.frame_sample_count());
-        let (mut packet_producer, packet_consumer) = rtrb::RingBuffer::new(QUEUE_CAPACITY_FRAMES);
-        let (mut free_packet_producer, mut free_packet_consumer) =
-            rtrb::RingBuffer::new(POOL_CAPACITY_FRAMES);
-        for _ in 0..POOL_CAPACITY_FRAMES {
-            free_packet_producer
-                .push(NativeInputPacket::new(maximum_callback_bytes))
-                .map_err(|_| {
-                    CaptureError::BackendInit("input packet pool initialization failed".to_owned())
-                })?;
-        }
         let running = Arc::new(AtomicBool::new(true));
         let counters = CaptureObservationCounters::default();
         initialize_monotonic_timestamp_domain();
         let stable_id =
             StableSourceId::new(Platform::Macos, SourceKind::InputDevice, stable_device_id);
         let source_id = stable_id.source_id();
-        let callback_counters = counters.clone();
-        let callback_discontinuity_pending = Arc::new(AtomicBool::new(false));
-        let error_discontinuity_pending = Arc::clone(&callback_discontinuity_pending);
-        let mut pending_packet = None;
+        let error_discontinuity_pending = Arc::new(AtomicBool::new(false));
+        let (mut dispatch, mut reader) = InputDispatch::new(
+            maximum_callback_bytes,
+            counters.clone(),
+            Arc::clone(&error_discontinuity_pending),
+        )?;
         let data_callback = move |data: &cpal::Data, callback_info: &cpal::InputCallbackInfo| {
-            callback_counters.observe_callback_buffer();
-            if let Some(packet) = pending_packet.take() {
-                if let Err(PushError::Full(packet)) = packet_producer.push(packet) {
-                    pending_packet = Some(packet);
-                    callback_counters.observe_dispatch_queue_full();
-                    callback_discontinuity_pending.store(true, Ordering::Release);
-                    return;
-                }
-            }
-            let bytes = data.bytes();
-            if data.sample_format() != native_sample_format
-                || data.len() > maximum_callback_samples
-                || bytes.len() > maximum_callback_bytes
-            {
-                callback_counters.observe_oversized_buffer();
-                callback_discontinuity_pending.store(true, Ordering::Release);
-                return;
-            }
-            let Ok(mut packet) = free_packet_consumer.pop() else {
-                callback_counters.observe_pool_exhaustion();
-                callback_discontinuity_pending.store(true, Ordering::Release);
-                return;
-            };
-            packet.storage[..bytes.len()].copy_from_slice(bytes);
-            packet.length_bytes = bytes.len();
-            let timestamp = input_capture_timestamp(monotonic_timestamp_ns(), callback_info);
-            if timestamp.epoch_clamped {
-                callback_counters.observe_timestamp_epoch_clamp();
-            }
-            packet.timestamp_ns = timestamp.timestamp_ns;
-            packet.starts_after_discontinuity =
-                callback_discontinuity_pending.swap(false, Ordering::AcqRel);
-            if let Err(PushError::Full(packet)) = packet_producer.push(packet) {
-                pending_packet = Some(packet);
-                callback_counters.observe_dispatch_queue_full();
-                callback_discontinuity_pending.store(true, Ordering::Release);
-            }
+            dispatch.submit(
+                data.bytes(),
+                data.sample_format() == native_sample_format
+                    && data.len() <= maximum_callback_samples,
+                input_capture_timestamp(monotonic_timestamp_ns(), callback_info),
+            );
         };
         let error_counters = counters.clone();
         let mut runtime_failure_event = runtime_event_sender.as_ref().map(|_| {
@@ -378,7 +319,6 @@ impl MacosInputSource {
         let reader_thread = std::thread::Builder::new()
             .name("pks-input-reader".to_owned())
             .spawn(move || {
-                let mut packet_consumer = packet_consumer;
                 let mut frame_normalizer = frame_normalizer;
                 let mut rate_converter = StreamingLinearResampler::new(
                     native_sample_rate_hz,
@@ -449,19 +389,19 @@ impl MacosInputSource {
                     }
                 };
                 while reader_running.load(Ordering::Acquire) {
-                    match packet_consumer.pop() {
+                    match reader.packets.pop() {
                         Ok(packet) => {
                             process_packet(&packet);
-                            if let Err(PushError::Full(_)) = free_packet_producer.push(packet) {
+                            if let Err(PushError::Full(_)) = reader.recycle.push(packet) {
                                 reader_counters.observe_invalid_buffer();
                             }
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(1)),
                     }
                 }
-                while let Ok(packet) = packet_consumer.pop() {
+                while let Ok(packet) = reader.packets.pop() {
                     process_packet(&packet);
-                    if let Err(PushError::Full(_)) = free_packet_producer.push(packet) {
+                    if let Err(PushError::Full(_)) = reader.recycle.push(packet) {
                         reader_counters.observe_invalid_buffer();
                     }
                 }
@@ -469,15 +409,15 @@ impl MacosInputSource {
             .map_err(|error| CaptureError::BackendInit(format!("input reader thread: {error}")))?;
 
         if cancellation.is_requested() {
-            running.store(false, Ordering::Release);
             drop(stream);
+            running.store(false, Ordering::Release);
             let cleanup_error =
                 crate::capture::join_capture_worker(reader_thread, "macOS input reader").err();
             return Err(crate::capture::CaptureOpenFailure::Cancelled { cleanup_error });
         }
         if let Err(error) = stream.play() {
-            running.store(false, Ordering::Release);
             drop(stream);
+            running.store(false, Ordering::Release);
             let cleanup_error =
                 crate::capture::join_capture_worker(reader_thread, "macOS input reader").err();
             return Err(crate::capture::CaptureOpenFailure::Backend {
@@ -525,8 +465,9 @@ impl MacosInputSource {
     }
 
     fn stop_reader(&mut self) -> Result<(), CaptureError> {
-        self.running.store(false, Ordering::Release);
+        // Stop the producer before allowing the reader to finish its last drain.
         self.stream.take();
+        self.running.store(false, Ordering::Release);
         self.reader_thread.take().map_or(Ok(()), |thread| {
             crate::capture::join_capture_worker(thread, "macOS input reader")
         })
