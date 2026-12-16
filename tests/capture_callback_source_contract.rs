@@ -1,4 +1,5 @@
 const MACOS_INPUT: &str = include_str!("../src/capture/platform/macos/input.rs");
+const MACOS_DISPATCH: &str = include_str!("../src/capture/platform/macos/input/dispatch.rs");
 const LINUX_CAPTURE: &str = include_str!("../src/capture/platform/linux/pipewire.rs");
 const WINDOWS_CAPTURE: &str = include_str!("../src/capture/platform/windows/source.rs");
 const MACOS_NATIVE_TAP: &str = include_str!("../native/macos/asp/source_discovery.m");
@@ -95,10 +96,31 @@ fn given_macos_input_callback_when_source_changes_then_realtime_contract_remains
         "macOS CPAL input callback",
         callback,
         &[
-            "free_packet_consumer.pop()",
-            "copy_from_slice(bytes)",
-            "packet_producer.push(packet)",
+            "dispatch.submit(",
+            "data.bytes()",
+            "input_capture_timestamp(",
         ],
+    );
+    let dispatch = fragment_between(
+        MACOS_DISPATCH,
+        "pub(super) fn submit(",
+        "pub(super) struct NativeInputPacket",
+    );
+    assert_realtime_fragment(
+        "macOS CPAL packet dispatch",
+        dispatch,
+        &[
+            "self.packets.write_chunk_uninit(1)",
+            "self.available.pop()",
+            "copy_from_slice(bytes)",
+            "slot.fill_from_iter([packet])",
+            "observe_dispatch_queue_full()",
+            "observe_pool_exhaustion()",
+        ],
+    );
+    assert!(
+        dispatch.find("write_chunk_uninit(1)") < dispatch.find("self.available.pop()"),
+        "reserve the reader slot before checking out packet storage"
     );
     for reader_only_operation in [
         "decode_interleaved_to_mono",
@@ -107,7 +129,7 @@ fn given_macos_input_callback_when_source_changes_then_realtime_contract_remains
         "frame_pool.acquire",
     ] {
         assert!(
-            !callback.contains(reader_only_operation),
+            !callback.contains(reader_only_operation) && !dispatch.contains(reader_only_operation),
             "macOS CPAL input callback contains reader-only operation {reader_only_operation:?}"
         );
     }
