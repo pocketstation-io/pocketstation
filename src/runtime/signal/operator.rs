@@ -1046,6 +1046,30 @@ async fn run_prepared_worker(
     close_result
 }
 
+enum ProcessAttempt {
+    Completed(Result<Vec<SignalEnvelope>, NodeError>),
+    TimedOut,
+    Cancelled,
+}
+
+async fn attempt_process(
+    process: crate::graph::AsyncNodeFuture<'_, Result<Vec<SignalEnvelope>, NodeError>>,
+    deadline: tokio::time::Sleep,
+    cancellation_notify: &Notify,
+    cancellation_enabled: bool,
+) -> ProcessAttempt {
+    tokio::pin!(process, deadline);
+    // Cancellation has first refusal. A response already ready when the executor
+    // resumes must not lose to a simultaneously ready timer. As with Tokio's
+    // timeout future, this bounds pending work, not OS scheduling latency.
+    tokio::select! {
+        biased;
+        _ = cancellation_notify.notified(), if cancellation_enabled => ProcessAttempt::Cancelled,
+        result = &mut process => ProcessAttempt::Completed(result),
+        _ = &mut deadline => ProcessAttempt::TimedOut,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_operator_loop(
     manifest: &AsyncOperatorManifest,
@@ -1057,12 +1081,6 @@ async fn run_operator_loop(
     observations: &AsyncOperatorObservationState,
     timeout_duration: Duration,
 ) -> Result<(), AsyncOperatorWorkerError> {
-    enum ProcessAttempt {
-        Completed(Result<Vec<SignalEnvelope>, NodeError>),
-        TimedOut,
-        Cancelled,
-    }
-
     let mut cancellation_cleanup_done = false;
     loop {
         let (input_port, envelope) = if cancellation.load(Ordering::Acquire) {
@@ -1134,15 +1152,13 @@ async fn run_operator_loop(
             };
             envelope
         };
-        let process_attempt = {
-            let process = node.process_port(&input_port, envelope);
-            tokio::pin!(process);
-            tokio::select! {
-                result = &mut process => ProcessAttempt::Completed(result),
-                _ = tokio::time::sleep(timeout_duration) => ProcessAttempt::TimedOut,
-                _ = cancellation_notify.notified(), if !cancellation_cleanup_done => ProcessAttempt::Cancelled,
-            }
-        };
+        let process_attempt = attempt_process(
+            node.process_port(&input_port, envelope),
+            tokio::time::sleep(timeout_duration),
+            cancellation_notify,
+            !cancellation_cleanup_done,
+        )
+        .await;
         let emitted = match process_attempt {
             ProcessAttempt::Completed(Ok(emitted)) => emitted,
             ProcessAttempt::Completed(Err(NodeError::ProcessTimeout { timeout_ms })) => {
@@ -2860,6 +2876,57 @@ mod tests {
             worker.finish_and_join().await.unwrap_err(),
             AsyncOperatorWorkerError::OutputSignalMismatch
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_ready_response_when_timer_is_also_ready_then_reply_survives() {
+        let notify = Notify::new();
+        // Model executor resumption after a completed native reply and the timer
+        // have both become ready. No audio, native timing or throughput claim.
+        for _ in 0..64 {
+            let deadline =
+                tokio::time::sleep_until(tokio::time::Instant::now() - Duration::from_secs(1));
+            let attempt = attempt_process(
+                Box::pin(std::future::ready(Ok(Vec::new()))),
+                deadline,
+                &notify,
+                true,
+            )
+            .await;
+            assert!(
+                matches!(attempt, ProcessAttempt::Completed(Ok(_))),
+                "a completed response lost arbitration to an already-ready timer"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_ready_response_when_cancel_is_also_ready_then_cancel_wins() {
+        let notify = Notify::new();
+        for _ in 0..64 {
+            notify.notify_one();
+            let attempt = attempt_process(
+                Box::pin(std::future::ready(Ok(Vec::new()))),
+                tokio::time::sleep_until(tokio::time::Instant::now() - Duration::from_secs(1)),
+                &notify,
+                true,
+            )
+            .await;
+            assert!(matches!(attempt, ProcessAttempt::Cancelled));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_pending_response_when_timer_is_ready_then_timeout_remains_bounded() {
+        let notify = Notify::new();
+        let attempt = attempt_process(
+            Box::pin(std::future::pending()),
+            tokio::time::sleep_until(tokio::time::Instant::now() - Duration::from_secs(1)),
+            &notify,
+            true,
+        )
+        .await;
+        assert!(matches!(attempt, ProcessAttempt::TimedOut));
     }
 
     #[tokio::test(flavor = "current_thread")]

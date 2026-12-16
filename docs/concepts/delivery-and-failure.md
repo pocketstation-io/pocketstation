@@ -106,6 +106,20 @@ Provider retries must have a finite attempt count, per-attempt deadline, total
 elapsed deadline, and cancellation. Core does not invent provider credentials,
 reconnection tokens, or retry rules.
 
+## Understand async completion and deadlines
+
+An async operator may have a completed response waiting when its executor next
+runs. If cancellation, that response and the process timer are ready together,
+explicit cancellation wins. Otherwise the ready response is consumed before the
+timer, consistent with Tokio's timeout future. A still-pending operation expires
+at the configured deadline and follows its declared failure/cleanup policy.
+Once a native request is cancelled, its later output remains discarded.
+
+These cooperative deadlines do not guarantee OS scheduling latency or prove that
+a response was rendered within its budget. Read processing duration, drops,
+interruptions and finalization outcomes separately. Deadline durations and capture
+callback scheduling are unchanged by this completion rule.
+
 ## Continue developing
 
 - [Send Session audio to an external system](../guides/connectors.md)
