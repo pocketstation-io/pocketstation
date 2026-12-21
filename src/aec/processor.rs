@@ -35,6 +35,9 @@ pub(crate) struct EchoProcessor {
     last_render_time_ns: Option<u64>,
     last_microphone: Option<LastMicrophone>,
     next_output_sequence: u64,
+    recovery_epoch: u64,
+    recovery_boundary_pending: bool,
+    last_output_input: Option<SignalLineage>,
     flushed: bool,
 }
 
@@ -61,6 +64,9 @@ impl EchoProcessor {
             last_render_time_ns: None,
             last_microphone: None,
             next_output_sequence: 0,
+            recovery_epoch: 0,
+            recovery_boundary_pending: false,
+            last_output_input: None,
             flushed: false,
         }
     }
@@ -82,6 +88,20 @@ impl EchoProcessor {
         self.diagnostics.processing_generation =
             self.diagnostics.processing_generation.saturating_add(1);
         self.diagnostics.state = EchoCancellationState::Reset;
+    }
+
+    pub(crate) fn recover(&mut self) -> Result<u64, NodeError> {
+        self.recovery_epoch = self
+            .recovery_epoch
+            .checked_add(1)
+            .ok_or_else(|| failure("AEC recovery epoch exhausted"))?;
+        if self.diagnostics.processing_generation == u64::MAX {
+            return Err(failure("AEC processing generation exhausted"));
+        }
+        self.reset();
+        self.recovery_boundary_pending = true;
+        self.publish();
+        Ok(self.diagnostics.processing_generation)
     }
 
     fn validate_input(
@@ -439,6 +459,27 @@ impl EchoProcessor {
         generation: Option<OutputGeneration>,
         metadata: AudioProcessing,
     ) -> Result<SignalEnvelope, NodeError> {
+        if self.recovery_boundary_pending {
+            if let Some(previous) = self.last_output_input.filter(|previous| {
+                previous.source_id() == input.source_id()
+                    && previous.stream_id() == input.stream_id()
+                    && previous.source_generation() == input.source_generation()
+            }) {
+                // Computed-but-expired output already consumed its sequence.
+                // Add only actual missing microphone input positions; a render
+                // stall with contiguous microphone input creates no PCM gap.
+                let lost = input
+                    .sequence_number()
+                    .saturating_sub(previous.sequence_number())
+                    .saturating_sub(1);
+                self.next_output_sequence = self
+                    .next_output_sequence
+                    .checked_add(lost)
+                    .ok_or_else(|| failure("AEC output sequence exhausted"))?;
+            }
+            self.recovery_boundary_pending = false;
+        }
+        self.last_output_input = Some(input);
         let sequence = self.next_output_sequence;
         self.next_output_sequence = sequence
             .checked_add(1)
@@ -450,7 +491,10 @@ impl EchoProcessor {
             input.clock_id(),
             sequence,
             input.source_generation(),
-            input.discontinuity_epoch(),
+            input
+                .discontinuity_epoch()
+                .checked_add(self.recovery_epoch)
+                .ok_or_else(|| failure("AEC discontinuity epoch exhausted"))?,
             input.policy_epoch(),
         )
         .map_err(failure)?;

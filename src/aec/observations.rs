@@ -121,6 +121,21 @@ impl ObservationState {
     }
 
     #[cfg(feature = "aec")]
+    pub(crate) fn acknowledge_recovery(&self, generation: u64) -> Result<(), crate::NodeError> {
+        let mut current = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.last_error.is_some() || current.processing_generation != generation {
+            return Err(crate::NodeError::Process(
+                "AEC recovery acknowledgement is stale or failed".into(),
+            ));
+        }
+        current.state = EchoCancellationState::Reset;
+        Ok(())
+    }
+
+    #[cfg(feature = "aec")]
     pub(crate) fn fail(&self, message: String) {
         let mut current = self
             .0

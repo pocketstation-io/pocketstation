@@ -5,6 +5,15 @@ use crate::graph::{
 };
 use crate::graph::{SemanticRole, SignalEnvelope};
 
+/// Result of restoring an owned operator after an expired process future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRecovery {
+    /// The operator retains the ordinary terminal/failure-policy behavior.
+    Unsupported,
+    /// Expired work is quiescent, late results are discarded, and state is reset.
+    Resumed,
+}
+
 /// Async Operator API for models, connectors, transports, and control-plane work.
 ///
 /// `AsyncNode` is intentionally separate from `RuntimeNode`: realtime nodes process
@@ -33,8 +42,26 @@ pub trait AsyncNode: Send {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Opt-in recovery while Session remains active. Implementations must retain
+    /// the same owned worker, discard expired results, and make lost continuity
+    /// explicit before accepting new input. The request deadline is unchanged;
+    /// recovery may await quiescence without accepting further input. Cancellation
+    /// drops this future; it must never create an unowned replacement worker.
+    fn recover_after_timeout<'a>(
+        &'a mut self,
+    ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
+        Box::pin(async { Ok(ProcessRecovery::Unsupported) })
+    }
+
     fn cancel<'a>(&'a mut self) -> AsyncNodeFuture<'a, Result<(), NodeError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Opts a non-preemptible worker into retaining its close future and join
+    /// custody after the lifecycle wait expires. Session reports pending cleanup;
+    /// Drop may wait for actual completion. Ordinary async nodes remain bounded.
+    fn retain_close_after_timeout(&self) -> bool {
+        false
     }
 
     fn close<'a>(&'a mut self) -> AsyncNodeFuture<'a, Result<(), NodeError>> {

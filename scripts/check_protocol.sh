@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cargo_args=(--locked)
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--release" ]; }; then
+  echo "usage: bash scripts/check_protocol.sh [--release]" >&2
+  exit 2
+fi
+if [ "$#" -eq 1 ]; then
+  cargo_args+=(--release)
+fi
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 cd "${repo_root}"
@@ -82,10 +91,10 @@ fi
 echo "  pass"
 
 echo "LAW-15: hot path purity..."
-cargo test --quiet --test capture_callback_source_contract
-cargo test --quiet --features internal-testing --test capture_hot_path_alloc
-cargo test --quiet --features internal-testing --test codec_hot_path_alloc
-cargo test --quiet --features internal-testing --test runtime_plan_router_alloc
+cargo test "${cargo_args[@]}" --quiet --test capture_callback_source_contract
+cargo test "${cargo_args[@]}" --quiet --features internal-testing --test capture_hot_path_alloc
+cargo test "${cargo_args[@]}" --quiet --features internal-testing --test codec_hot_path_alloc
+cargo test "${cargo_args[@]}" --quiet --features internal-testing --test runtime_plan_router_alloc
 echo "  pass"
 
 echo "LAW-16: test naming..."
@@ -143,6 +152,6 @@ echo "Rust format..."
 cargo fmt --all -- --check
 
 echo "Rust clippy..."
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy "${cargo_args[@]}" --all-targets --all-features -- -D warnings
 
 echo "=== All CODE_PROTOCOL checks passed ==="

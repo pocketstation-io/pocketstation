@@ -6,7 +6,7 @@ use crate::frame::{SessionId, SourceId, StemId};
 use crate::graph::{
     AsyncNode, AsyncOperatorFactory, AsyncOperatorManifest, AsyncOperatorPrepareContext, MediaCaps,
     NodeConfig, NodeError, OperatorCancellationPolicy, OperatorFailurePolicy, PortDirection,
-    PortPrepareContext, RouteSettings, SignalEnvelope, SignalPayload, SignalSpec,
+    PortPrepareContext, ProcessRecovery, RouteSettings, SignalEnvelope, SignalPayload, SignalSpec,
 };
 use crate::graph::{EdgeId, NodeId};
 use tokio::sync::Notify;
@@ -113,6 +113,14 @@ pub struct CompiledOperatorInputDetails {
 }
 
 impl AsyncOperatorWorkerSource {
+    fn queued(&self) -> u64 {
+        match self {
+            #[cfg(any(test, feature = "internal-testing"))]
+            Self::Direct(receiver) => receiver.observations().depth_signals,
+            Self::Compiled { receiver, .. } => receiver.observations().queue_depth_frames,
+            Self::Typed { receiver, .. } => receiver.observation_handle().snapshot().depth_signals,
+        }
+    }
     fn recv(&mut self) -> Result<Option<SignalEnvelope>, AsyncOperatorWorkerError> {
         match self {
             #[cfg(any(test, feature = "internal-testing"))]
@@ -192,6 +200,25 @@ struct AsyncOperatorWorkerInputs {
 }
 
 impl AsyncOperatorWorkerInputs {
+    fn discard_recovery_backlog(
+        &mut self,
+        observations: &AsyncOperatorObservationState,
+    ) -> Result<(), AsyncOperatorWorkerError> {
+        // Snapshot each bounded queue once. Active producers cannot turn this
+        // recovery boundary into an unbounded drain.
+        for source in &mut self.sources {
+            let queued = source.queued();
+            for _ in 0..queued {
+                if source.recv()?.is_none() {
+                    break;
+                }
+                observations
+                    .input_dropped_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
     fn close_typed_inputs(&mut self) {
         for source in &mut self.sources {
             match source {
@@ -285,6 +312,19 @@ pub struct AsyncOperatorWorker {
     cancellation_notify: Arc<Notify>,
     observations: AsyncOperatorObservationHandle,
     join: JoinHandle<Result<(), AsyncOperatorWorkerError>>,
+}
+
+/// The existing cancellation authority, retained across an owning join future.
+pub(crate) struct AsyncOperatorCancellationHandle {
+    cancellation: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl AsyncOperatorCancellationHandle {
+    pub(crate) fn request(&self) {
+        self.cancellation.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
 }
 
 #[cfg(any(test, feature = "internal-testing"))]
@@ -963,6 +1003,13 @@ impl AsyncOperatorWorker {
         }
     }
 
+    pub(crate) fn cancellation_handle(&self) -> AsyncOperatorCancellationHandle {
+        AsyncOperatorCancellationHandle {
+            cancellation: Arc::clone(&self.cancellation),
+            notify: Arc::clone(&self.cancellation_notify),
+        }
+    }
+
     pub async fn cancel_and_join(self) -> Result<(), AsyncOperatorWorkerError> {
         self.request_cancel();
         #[cfg(any(test, feature = "internal-testing"))]
@@ -1036,8 +1083,21 @@ async fn run_prepared_worker(
         // ordinary worker failure must leave its disappearance unexpected.
         input.close_typed_inputs();
     }
-    let close_result = match tokio::time::timeout(timeout_duration, node.close()).await {
+    // Reentry bridges can finish even while native ownership remains pending.
+    drop(input);
+    drop(output_branches);
+    let retain_close = node.retain_close_after_timeout();
+    let mut close = node.close();
+    let close_result = match tokio::time::timeout(timeout_duration, &mut close).await {
         Ok(result) => result.map_err(AsyncOperatorWorkerError::Close),
+        Err(_) if retain_close => {
+            // Retain the borrowed node and its join custody. Session bounds the
+            // wait, reports uncertainty, and keeps this same host until joined.
+            let _ = close.await;
+            Err(AsyncOperatorWorkerError::CloseTimeout {
+                timeout_ms: manifest.deadline.process_timeout_ms,
+            })
+        }
         Err(_) => Err(AsyncOperatorWorkerError::CloseTimeout {
             timeout_ms: manifest.deadline.process_timeout_ms,
         }),
@@ -1163,7 +1223,20 @@ async fn run_operator_loop(
             ProcessAttempt::Completed(Ok(emitted)) => emitted,
             ProcessAttempt::Completed(Err(NodeError::ProcessTimeout { timeout_ms })) => {
                 observations.timeout_total.fetch_add(1, Ordering::Relaxed);
+                if recover_node(node, cancellation, cancellation_notify).await? {
+                    input.discard_recovery_backlog(observations)?;
+                    continue;
+                }
+                let cancelled = cancellation.load(Ordering::Acquire);
+                if cancelled {
+                    observations
+                        .cancellation_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 cancel_node(node, timeout_duration, manifest.deadline.process_timeout_ms).await?;
+                if cancelled {
+                    break;
+                }
                 if manifest.failure == OperatorFailurePolicy::StopWorker {
                     return Err(AsyncOperatorWorkerError::Timeout { timeout_ms });
                 }
@@ -1180,7 +1253,20 @@ async fn run_operator_loop(
             }
             ProcessAttempt::TimedOut => {
                 observations.timeout_total.fetch_add(1, Ordering::Relaxed);
+                if recover_node(node, cancellation, cancellation_notify).await? {
+                    input.discard_recovery_backlog(observations)?;
+                    continue;
+                }
+                let cancelled = cancellation.load(Ordering::Acquire);
+                if cancelled {
+                    observations
+                        .cancellation_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 cancel_node(node, timeout_duration, manifest.deadline.process_timeout_ms).await?;
+                if cancelled {
+                    break;
+                }
                 if manifest.failure == OperatorFailurePolicy::StopWorker {
                     return Err(AsyncOperatorWorkerError::Timeout {
                         timeout_ms: manifest.deadline.process_timeout_ms,
@@ -1230,6 +1316,27 @@ async fn cancel_node(
     match tokio::time::timeout(timeout_duration, node.cancel()).await {
         Ok(result) => result.map_err(AsyncOperatorWorkerError::Cancel),
         Err(_) => Err(AsyncOperatorWorkerError::CancelTimeout { timeout_ms }),
+    }
+}
+
+async fn recover_node(
+    node: &mut dyn AsyncNode,
+    cancellation: &AtomicBool,
+    cancellation_notify: &Notify,
+) -> Result<bool, AsyncOperatorWorkerError> {
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation_notify.notified() => Ok(false),
+        result = node.recover_after_timeout() => {
+            match result {
+                Ok(ProcessRecovery::Resumed) => Ok(!cancellation.load(Ordering::Acquire)),
+                Ok(ProcessRecovery::Unsupported) => Ok(false),
+                Err(error) => Err(AsyncOperatorWorkerError::Process(error)),
+            }
+        }
     }
 }
 
@@ -1389,6 +1496,7 @@ mod tests {
         Audio,
         Slow,
         ReportedTimeout,
+        PendingClose,
     }
 
     struct TestFactory {
@@ -1480,7 +1588,8 @@ mod tests {
                 let (signal, specification) = match self.behavior {
                     TestBehavior::NonterminalThenTerminal
                     | TestBehavior::Slow
-                    | TestBehavior::ReportedTimeout => {
+                    | TestBehavior::ReportedTimeout
+                    | TestBehavior::PendingClose => {
                         let specification = if output_index == 0 {
                             nonterminal_spec()
                         } else {
@@ -1571,6 +1680,9 @@ mod tests {
         fn close<'a>(&'a mut self) -> crate::graph::AsyncNodeFuture<'a, Result<(), NodeError>> {
             Box::pin(async move {
                 self.closed.store(true, Ordering::Release);
+                if matches!(self.behavior, TestBehavior::PendingClose) {
+                    std::future::pending::<()>().await;
+                }
                 Ok(())
             })
         }
@@ -2958,6 +3070,40 @@ mod tests {
         assert_eq!(snapshot.graceful_finish_total, 0);
         assert!(snapshot.joined);
         assert!(closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn given_default_async_node_when_close_stays_pending_then_deadline_reclaims_worker_and_host() {
+        let host = crate::runtime::AsyncRuntimeHost::new("default-pending-close").unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let node_factory = factory(
+            "operator.pending-close",
+            "operator.pending-close.node",
+            TestBehavior::PendingClose,
+            5,
+            OperatorFailurePolicy::StopWorker,
+            Arc::clone(&closed),
+        );
+        let (worker, _outputs) = host
+            .execute(Duration::from_secs(1), async move {
+                AsyncOperatorWorker::spawn(node_factory, &NodeConfig::new(), &[output_branch(1)])
+                    .unwrap()
+            })
+            .unwrap();
+        let observations = worker.observations();
+        let started = std::time::Instant::now();
+        let result = host
+            .execute_cleanup(Duration::from_millis(100), worker.finish_and_join())
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(AsyncOperatorWorkerError::CloseTimeout { timeout_ms: 5 })
+        ));
+        assert!(closed.load(Ordering::Acquire));
+        assert!(observations.snapshot().joined);
+        assert!(host.cleanup_finished());
+        host.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[tokio::test(flavor = "current_thread")]

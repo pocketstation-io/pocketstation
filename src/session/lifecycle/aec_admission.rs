@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use crate::graph::{
     AsyncNode, AsyncNodeFuture, AsyncOperatorFactory, AsyncOperatorManifest,
-    AsyncOperatorPrepareContext, ConfigError, NodeConfig, NodeError, SignalEnvelope,
+    AsyncOperatorPrepareContext, ConfigError, NodeConfig, NodeError, ProcessRecovery,
+    SignalEnvelope,
 };
 
 use super::telemetry::SourceAecAdmission;
@@ -71,6 +72,33 @@ impl AecAdmissionNode {
 }
 
 impl AsyncNode for AecAdmissionNode {
+    fn retain_close_after_timeout(&self) -> bool {
+        self.inner.retain_close_after_timeout()
+    }
+
+    fn recover_after_timeout<'a>(
+        &'a mut self,
+    ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
+        Box::pin(async move {
+            self.check().map_err(NodeError::Process)?;
+            let before = self
+                .inputs
+                .iter()
+                .map(SourceAecAdmission::recovery_checkpoint)
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = self.inner.recover_after_timeout().await;
+            self.check().map_err(NodeError::Process)?;
+            for (input, checkpoint) in self.inputs.iter().zip(before) {
+                if input.recovery_checkpoint()? != checkpoint {
+                    let failure = "AEC input changed during deadline recovery".to_owned();
+                    self.failure = Some(failure.clone());
+                    return Err(NodeError::Process(failure));
+                }
+            }
+            result
+        })
+    }
+
     fn prepare<'a>(
         &'a mut self,
         context: &'a AsyncOperatorPrepareContext,
@@ -178,6 +206,17 @@ mod tests {
     }
 
     fn admitted_input() -> (CaptureProcessingReporter, SourceAecAdmission) {
+        let (reporter, admission, _, _, _) = admitted_source();
+        (reporter, admission)
+    }
+
+    fn admitted_source() -> (
+        CaptureProcessingReporter,
+        SourceAecAdmission,
+        SourceCaptureObservationHandle,
+        crate::capture::CaptureObservationReceipt,
+        crate::capture::CaptureOpenMetadata,
+    ) {
         let (reporter, observation) = capture_processing_observations();
         reporter.replace(CaptureProcessingObservations {
             echo_processed: Some(false),
@@ -195,13 +234,12 @@ mod tests {
         .unwrap()
         .open()
         .unwrap();
-        let source = SourceCaptureObservationHandle::new(
-            capture.observation_receipt(),
-            capture.open_metadata(),
-        );
+        let receipt = capture.observation_receipt();
+        let metadata = capture.open_metadata();
+        let source = SourceCaptureObservationHandle::new(receipt.clone(), metadata);
         let admission = source.aec_admission().unwrap();
         capture.stop_and_join().unwrap();
-        (reporter, admission)
+        (reporter, admission, source, receipt, metadata)
     }
 
     fn processed() -> CaptureProcessingObservations {
@@ -231,9 +269,27 @@ mod tests {
     struct RecordingNode {
         calls: Arc<Calls>,
         during_processing: Option<CaptureProcessingReporter>,
+        replace_during_recovery: Option<(
+            SourceCaptureObservationHandle,
+            crate::capture::CaptureObservationReceipt,
+            crate::capture::CaptureOpenMetadata,
+        )>,
     }
 
     impl AsyncNode for RecordingNode {
+        fn recover_after_timeout<'a>(
+            &'a mut self,
+        ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
+            Box::pin(async move {
+                if let Some(reporter) = &self.during_processing {
+                    reporter.replace(processed());
+                }
+                if let Some((source, receipt, metadata)) = &self.replace_during_recovery {
+                    source.replace(receipt.clone(), *metadata, 1);
+                }
+                Ok(ProcessRecovery::Resumed)
+            })
+        }
         fn prepare<'a>(
             &'a mut self,
             _: &'a AsyncOperatorPrepareContext,
@@ -285,6 +341,7 @@ mod tests {
                 inner: Box::new(RecordingNode {
                     calls: Arc::clone(&calls),
                     during_processing: reporter,
+                    replace_during_recovery: None,
                 }),
                 inputs: vec![admission],
                 failure: None,
@@ -311,6 +368,53 @@ mod tests {
         node.close().await.unwrap();
         assert_eq!(calls.cancelled_total.load(Ordering::SeqCst), 1);
         assert_eq!(calls.closed_total.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn given_processing_revocation_during_recovery_when_reset_returns_then_recovery_stays_terminal(
+    ) {
+        let (reporter, admission) = admitted_input();
+        let (mut node, _) = node(admission, Some(reporter.clone()));
+        assert!(node.recover_after_timeout().await.is_err());
+        reporter.replace(CaptureProcessingObservations {
+            echo_processed: Some(false),
+            ..Default::default()
+        });
+        assert!(node.recover_after_timeout().await.is_err());
+        assert!(node.process(input()).await.is_err());
+        node.cancel().await.unwrap();
+        node.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_admitted_input_when_recovery_acknowledges_then_resumed_contract_is_preserved() {
+        let (_, admission) = admitted_input();
+        let (mut node, _) = node(admission, None);
+        assert_eq!(
+            node.recover_after_timeout().await.unwrap(),
+            ProcessRecovery::Resumed
+        );
+    }
+
+    #[tokio::test]
+    async fn given_source_replaced_during_recovery_when_reset_returns_then_old_recovery_cannot_resume(
+    ) {
+        let (_, admission, source, receipt, mut metadata) = admitted_source();
+        metadata.source_generation = crate::capture::SourceGeneration(2);
+        metadata.discontinuity_epoch = 1;
+        let mut node = AecAdmissionNode {
+            inner: Box::new(RecordingNode {
+                calls: Arc::new(Calls::default()),
+                during_processing: None,
+                replace_during_recovery: Some((source, receipt, metadata)),
+            }),
+            inputs: vec![admission],
+            failure: None,
+        };
+        assert!(node.recover_after_timeout().await.is_err());
+        assert!(node.process(input()).await.is_err());
+        node.cancel().await.unwrap();
+        node.close().await.unwrap();
     }
 
     #[tokio::test]

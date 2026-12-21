@@ -48,10 +48,10 @@ pub use registry::NodeDefinitionRef;
 pub use registry::{NodeDefinition, NodeFactory, NodeRegistrationError, NodeRegistry};
 pub use runtime_node::RuntimeNode;
 pub use signal::{
-    AsyncNode, AsyncNodeFuture, AsyncOperatorPrepareContext, SignalContinuityError,
-    SignalContinuityObservation, SignalContinuityTracker, SignalDerivation, SignalDerivationError,
-    SignalEnvelope, SignalEnvelopeError, SignalLineage, SignalLineageError, SignalPayload,
-    SignalTiming, SignalTimingError,
+    AsyncNode, AsyncNodeFuture, AsyncOperatorPrepareContext, ProcessRecovery,
+    SignalContinuityError, SignalContinuityObservation, SignalContinuityTracker, SignalDerivation,
+    SignalDerivationError, SignalEnvelope, SignalEnvelopeError, SignalLineage, SignalLineageError,
+    SignalPayload, SignalTiming, SignalTimingError,
 };
 pub use signal::{
     AsyncOperatorFactory, AsyncOperatorManifest, AsyncOperatorManifestError,

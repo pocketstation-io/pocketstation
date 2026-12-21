@@ -107,11 +107,11 @@ pub use crate::graph::{
     MediaKind, Multiplicity, NodeConfig as OperatorConfiguration, NodeDefinition, NodeDescriptor,
     NodeError, NodeTypeId, OperatorCancellationPolicy, OperatorDeadlinePolicy,
     OperatorFailurePolicy, OperatorId, OperatorOutputRolePolicy, OperatorPermissionPolicy,
-    PortDirection, PortPrepareContext, PortSpec, RouteObservability, RouteSettings, SchemaRef,
-    SemanticRole, SignalClass, SignalContinuityError, SignalContinuityObservation,
-    SignalContinuityTracker, SignalDerivation, SignalDerivationError, SignalEnvelope,
-    SignalEnvelopeError, SignalId, SignalLineage, SignalLineageError, SignalPayload, SignalSpec,
-    SignalSpecError, SignalTiming, SignalTimingError, TextFormat,
+    PortDirection, PortPrepareContext, PortSpec, ProcessRecovery, RouteObservability,
+    RouteSettings, SchemaRef, SemanticRole, SignalClass, SignalContinuityError,
+    SignalContinuityObservation, SignalContinuityTracker, SignalDerivation, SignalDerivationError,
+    SignalEnvelope, SignalEnvelopeError, SignalId, SignalLineage, SignalLineageError,
+    SignalPayload, SignalSpec, SignalSpecError, SignalTiming, SignalTimingError, TextFormat,
 };
 pub use crate::session::declaration::{
     ApplicationSelector, ConnectionSpec, ConnectionTarget, DerivedStreamHandle, DeviceId,

@@ -245,6 +245,7 @@ pub struct RunningSession {
     route_observations: Vec<RouteObservationBinding>,
     derived_route_observations: Vec<DerivedRouteObservationBinding>,
     final_operator_observations: Vec<FinalOperatorObservation>,
+    pending_operator_observations: Vec<(OperatorInstanceId, AsyncOperatorObservationHandle)>,
     final_endpoint_observations: Vec<FinalEndpointObservation>,
     final_external_source_observations: Vec<SessionExternalSourceMetrics>,
     final_audio_reentry_observations: Vec<SessionAudioReentryMetrics>,
@@ -732,6 +733,7 @@ impl RunningSession {
     }
 
     pub fn stop(&mut self) -> SessionStopOutcome {
+        self.reap_pending_operator_cleanup();
         match self.stop_outcome {
             Some(outcome) => outcome,
             None => {
@@ -743,6 +745,7 @@ impl RunningSession {
     }
 
     pub fn cancel(&mut self) -> SessionStopOutcome {
+        self.reap_pending_operator_cleanup();
         match self.stop_outcome {
             Some(outcome) => outcome,
             None => {
@@ -750,6 +753,35 @@ impl RunningSession {
                 self.stop_outcome = Some(outcome);
                 outcome
             }
+        }
+    }
+
+    fn reap_pending_operator_cleanup(&mut self) {
+        if self.stop_outcome.is_none() {
+            return;
+        }
+        if self
+            .async_runtime_host
+            .as_ref()
+            .is_some_and(AsyncRuntimeHost::cleanup_finished)
+        {
+            if let Some(host) = self.async_runtime_host.take() {
+                let _ = host.shutdown();
+            }
+        }
+        // Read after an actual host join before releasing the live handles.
+        // A native join can precede its async worker's terminal observation.
+        for (id, observations) in &self.pending_operator_observations {
+            if let Some(finalized) = self
+                .final_operator_observations
+                .iter_mut()
+                .find(|value| value.operator_instance_id == *id)
+            {
+                finalized.observations = observations.snapshot();
+            }
+        }
+        if self.async_runtime_host.is_none() {
+            self.pending_operator_observations.clear();
         }
     }
 
@@ -874,6 +906,11 @@ impl RunningSession {
             .iter()
             .filter(|outcome| outcome.error.is_some())
             .count() as u64;
+        self.pending_operator_observations = self
+            .operators
+            .iter()
+            .map(|operator| (operator.instance_id, operator.observations.clone()))
+            .collect();
         let (operator_outcomes, operator_runtime_shutdown_error) =
             self.async_runtime_host.take().map_or_else(
                 || (Vec::new(), None),
@@ -883,7 +920,12 @@ impl RunningSession {
                         std::mem::take(&mut self.operators),
                         operator_termination,
                     );
-                    let shutdown_error = host.shutdown().err().map(|error| error.to_string());
+                    let shutdown_error = if host.cleanup_finished() {
+                        host.shutdown().err().map(|error| error.to_string())
+                    } else {
+                        self.async_runtime_host = Some(host);
+                        Some("operator cleanup remains owned and pending".to_owned())
+                    };
                     (outcomes, shutdown_error)
                 },
             );
@@ -1696,6 +1738,7 @@ pub(crate) fn start_prepared_session_cancellable_with_trace(
             .chain(external_route_observations)
             .collect(),
         final_operator_observations: Vec::new(),
+        pending_operator_observations: Vec::new(),
         final_endpoint_observations: Vec::new(),
         final_external_source_observations: Vec::new(),
         final_audio_reentry_observations: Vec::new(),
@@ -3137,16 +3180,22 @@ fn terminate_operators(
     operators
         .into_iter()
         .map(|operator| {
+            let cancellation = operator.worker.cancellation_handle();
             let result = match termination {
-                OperatorTermination::Finish => host.execute(
+                OperatorTermination::Finish => host.execute_cleanup(
                     operator.lifecycle_timeout,
                     operator.worker.finish_and_join(),
                 ),
-                OperatorTermination::Cancel => host.execute(
+                OperatorTermination::Cancel => host.execute_cleanup(
                     operator.lifecycle_timeout,
                     operator.worker.cancel_and_join(),
                 ),
             };
+            if result.is_err() {
+                // A graceful wait can expire while recovery owns a native call.
+                // Relinquish outputs before reentry joins, retaining close custody.
+                cancellation.request();
+            }
             let error = match result {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error.to_string()),
@@ -3195,7 +3244,7 @@ fn rollback_running_operators(
         for bridge in operator.generated_audio_bridges {
             bridge.cancel_and_join();
         }
-        let result = host.execute(
+        let result = host.execute_cleanup(
             operator.lifecycle_timeout,
             operator.worker.cancel_and_join(),
         );

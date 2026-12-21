@@ -1,5 +1,9 @@
 use std::future::Future;
 use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -27,12 +31,15 @@ pub struct AsyncRuntimeHost {
     handle: Handle,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    cleanup_in_flight: Arc<AtomicUsize>,
 }
 
 impl AsyncRuntimeHost {
     pub fn new(thread_name: impl Into<String>) -> Result<Self, AsyncRuntimeHostError> {
         let (handle_sender, handle_receiver) = mpsc::sync_channel(1);
         let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+        let cleanup_in_flight = Arc::new(AtomicUsize::new(0));
+        let runtime_cleanup = Arc::clone(&cleanup_in_flight);
         let thread = thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
@@ -48,6 +55,11 @@ impl AsyncRuntimeHost {
                 }
                 runtime.block_on(async {
                     let _ = shutdown_receiver.await;
+                    // Keep polling the actual owner until native cleanup joins.
+                    // Runtime Drop must not cancel that owner and detach its task.
+                    while runtime_cleanup.load(Ordering::Acquire) != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
                 });
             })
             .map_err(|error| AsyncRuntimeHostError::Start(error.to_string()))?;
@@ -59,6 +71,7 @@ impl AsyncRuntimeHost {
             handle,
             shutdown: Some(shutdown_sender),
             thread: Some(thread),
+            cleanup_in_flight,
         })
     }
 
@@ -98,6 +111,44 @@ impl AsyncRuntimeHost {
                 .map_err(|_| AsyncRuntimeHostError::ShutdownPanicked),
             None => Ok(()),
         }
+    }
+
+    /// Bounds the caller's wait while retaining cleanup on this owned runtime.
+    /// Unlike `execute`, expiry never drops the future holding a worker join.
+    pub(crate) fn execute_cleanup<F>(
+        &self,
+        timeout: Duration,
+        future: F,
+    ) -> Result<F::Output, AsyncRuntimeHostError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.cleanup_in_flight.fetch_add(1, Ordering::AcqRel);
+        let counter = Arc::clone(&self.cleanup_in_flight);
+        self.handle.spawn(async move {
+            struct CleanupGuard(Arc<AtomicUsize>);
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let cleanup_guard = CleanupGuard(counter);
+            let result = future.await;
+            drop(cleanup_guard);
+            let _ = sender.send(result);
+        });
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => AsyncRuntimeHostError::HostTimeout {
+                timeout_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
+            },
+            mpsc::RecvTimeoutError::Disconnected => AsyncRuntimeHostError::RuntimeStopped,
+        })
+    }
+
+    pub(crate) fn cleanup_finished(&self) -> bool {
+        self.cleanup_in_flight.load(Ordering::Acquire) == 0
     }
 }
 
