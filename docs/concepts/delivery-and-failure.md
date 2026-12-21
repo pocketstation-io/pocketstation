@@ -127,6 +127,23 @@ timer, consistent with Tokio's timeout future. A still-pending operation expires
 at the configured deadline and follows its declared failure/cleanup policy.
 Once a native request is cancelled, its later output remains discarded.
 
+An operator may opt into `AsyncNode::recover_after_timeout`. The default returns
+`ProcessRecovery::Unsupported`, preserving the declared failure policy. A
+`Resumed` result means the same owned worker has quiesced expired work, discarded
+late output and reset its state. This single owned recovery future can remain
+pending while Session is active; it accepts no further process request. The
+process deadline remains unchanged. The runtime discards the finite queued input
+snapshot before accepting fresh input. Explicit cancellation still wins. Built-in AEC
+uses this lifecycle with explicit processing generations and discontinuities.
+
+Lifecycle wait expiry does not prove a native worker has stopped. Session retains
+pending operator cleanup and its owned runtime, reports failure and unjoined
+observations, and preserves that failure even after a later Stop observes an
+actual join. Graceful lifecycle expiry cancels the pending recovery before output
+bridges join. Native workers explicitly opt into retaining close custody with
+`AsyncNode::retain_close_after_timeout`; default async close still times out and
+is cancelled. Session Drop can still wait for an opted-in truly blocked native call.
+
 These cooperative deadlines do not guarantee OS scheduling latency or prove that
 a response was rendered within its budget. Read processing duration, drops,
 interruptions and finalization outcomes separately. Deadline durations and capture

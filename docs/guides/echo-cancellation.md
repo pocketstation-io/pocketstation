@@ -233,17 +233,35 @@ durations, processing generation, reference age/lead and the last error.
 `Processing` means the engine ran; it does not assert convergence or measured
 echo removal. Processing errors remain observable after shutdown; late native
 replies cannot erase a terminal error. An interrupted request increments
-`interrupted_requests_total` and retains `Interrupted` after shutdown. A computed
+`interrupted_requests_total`. A computed
 reply abandoned by its awaiting request increments
-`discarded_output_frames_total`; the native worker then stops. These are output
+`discarded_output_frames_total`. These are output
 frames already processed, distinct from input frames discarded before processing.
 An interruption can result from stop or a deadline; it does not by itself prove
 an engine failure, so it does not manufacture a native `last_error`. Session's
-terminal outcome separately reports a process deadline failure. Processing
+terminal outcome separately reports an unrecovered process deadline failure. Processing
 durations measure complete native command wall time from enqueue to completion,
 including queue wait, reset, reference analysis and capture processing. They are
 neither just DSP CPU time nor acoustic signal delay. An independent application
 branch keeps delivering audio when echo processing fails.
+
+The process deadline remains 100 ms. After a pending process expires, one
+recovery future remains pending on this same native worker while Session is
+active, allowing it to finish the expired command, discard its output and reset.
+It accepts no new processing command during that wait. A consumed reset acknowledgement advances
+`Interrupted` to `Reset`; only subsequent processing advances it to `Processing`.
+Interruption, timeout and discarded-frame counters remain cumulative. Recovery
+does not erase a terminal error. Other operators keep their declared failure
+behavior unless they explicitly implement `AsyncNode::recover_after_timeout`.
+
+Recovery clears old microphone/reference pairing and tail state, discards the
+finite input backlog, and advances the processing generation and derived
+discontinuity epoch. Original source identity and source generation remain
+unchanged. Expired output and missing microphone input sequences remain explicit
+gaps; a reference-only interruption with contiguous microphone input does not
+invent missing PCM. Cancellation, source replacement during recovery and revoked
+input processing admission prevent resumption. Core never opens another source,
+substitutes raw microphone output or starts a replacement native worker.
 
 Preparation establishes the native capture and render formats, then clears its
 initialization audio before accepting actual input. Initialization samples never
@@ -260,6 +278,17 @@ awaits results; capture callbacks do not run the engine. Commands and retained
 audio have fixed queue limits. A native call cannot be forcibly interrupted;
 executor timeout is not a promise to terminate hung native code. Normal shutdown
 closes the command queue and joins its worker outside the Session executor.
+If the native worker cannot quiesce within Session's lifecycle wait, Stop returns
+a failed outcome with unjoined worker observations and retains the existing
+runtime and cleanup owner. Expiry of a graceful lifecycle wait requests
+cancellation before joining output bridges. Calling Stop again can observe actual completion and
+join that runtime; the original failed outcome is preserved. Dropping a Session
+still waits for actual owned cleanup and can therefore wait indefinitely for a
+truly blocked in-process native call. This provides no hard-stop or maximum Drop duration.
+The limited Stop wait requires retaining the RunningSession. A consumer that
+immediately consumes or drops it also waits for its actual cleanup. Ordinary
+async operators keep their close deadline unless they explicitly opt into
+`AsyncNode::retain_close_after_timeout` for non-preemptible worker custody.
 
 Normal output timestamps retain the microphone input interval and identify a
 new derived audio source. `frame.processing()` retains the actual input source,

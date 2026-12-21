@@ -8,9 +8,9 @@ use pocketstation::{
     CallbackCaptureBackend, CaptureDelivery, EndpointAudioFrame, EndpointAudioReceiver,
     EndpointDriverFactory, EndpointPortInput, EndpointSignalReceiver, NodeDefinition,
     PolledAudioBatchLease, PolledAudioPollError, PreparedCaptureBackend, PreparedEndpointDriver,
-    RunningEndpointDriver, RunningSession, Session, SessionComponentId, SessionLifecycleState,
-    SessionTraceRecord, SessionTraceRecordKind, SessionTraceTerminal, SharedAudioBufferHandle,
-    SharedAudioFrame, SignalEnvelope, SourceDriver, SourceFactory, Stream,
+    ProcessRecovery, RunningEndpointDriver, RunningSession, Session, SessionComponentId,
+    SessionLifecycleState, SessionTraceRecord, SessionTraceRecordKind, SessionTraceTerminal,
+    SharedAudioBufferHandle, SharedAudioFrame, SignalEnvelope, SourceDriver, SourceFactory, Stream,
 };
 
 fn accepts_public_contract<T: ?Sized>() {}
@@ -27,6 +27,7 @@ fn given_supported_contracts_when_named_from_crate_root_then_they_compile() {
     accepts_public_contract::<dyn SourceDriver>();
     accepts_public_contract::<dyn AsyncOperatorFactory>();
     accepts_public_contract::<dyn AsyncNode>();
+    accepts_public_contract::<ProcessRecovery>();
     accepts_public_contract::<dyn NodeDefinition>();
     accepts_public_contract::<dyn EndpointDriverFactory>();
     accepts_public_contract::<EndpointPortInput>();

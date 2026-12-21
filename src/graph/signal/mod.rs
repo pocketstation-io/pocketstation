@@ -15,7 +15,7 @@ pub use lineage::{SignalDerivation, SignalDerivationError, SignalLineage, Signal
 pub use operator::{
     AsyncNode, AsyncOperatorFactory, AsyncOperatorManifest, AsyncOperatorManifestError,
     OperatorCancellationPolicy, OperatorDeadlinePolicy, OperatorFailurePolicy,
-    OperatorOutputRolePolicy, OperatorPermissionPolicy,
+    OperatorOutputRolePolicy, OperatorPermissionPolicy, ProcessRecovery,
 };
 pub use payload::SignalPayload;
 pub use preparation::{AsyncNodeFuture, AsyncOperatorPrepareContext};

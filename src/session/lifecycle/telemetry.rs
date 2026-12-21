@@ -535,7 +535,7 @@ pub(super) struct SourceAecAdmission {
 
 #[cfg(feature = "aec")]
 impl SourceAecAdmission {
-    pub(super) fn check(&self) -> Result<(), crate::graph::NodeError> {
+    pub(super) fn recovery_checkpoint(&self) -> Result<u64, crate::graph::NodeError> {
         let state = self
             .capture
             .state
@@ -559,7 +559,11 @@ impl SourceAecAdmission {
                 "microphone processing changed after AEC admission; restart with an explicitly selected input".into(),
             ));
         }
-        Ok(())
+        Ok(state.capture_attach_count)
+    }
+
+    pub(super) fn check(&self) -> Result<(), crate::graph::NodeError> {
+        self.recovery_checkpoint().map(|_| ())
     }
 }
 

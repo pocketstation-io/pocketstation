@@ -13,6 +13,14 @@ struct DelayedCommandFactory {
     factory: crate::aec::AecOperatorFactory,
     barrier: std::sync::Mutex<Option<CommandBarrier>>,
     joined: Arc<std::sync::atomic::AtomicBool>,
+    relay_lifecycle: CommandRelayLifecycle,
+    held_microphone_indices: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandRelayLifecycle {
+    EndAfterHeld,
+    UntilClosed,
 }
 
 struct CommandBarrier {
@@ -25,6 +33,8 @@ struct DelayedCommandWorker {
     barrier: Option<CommandBarrier>,
     relay: Option<JoinHandle<()>>,
     joined: Arc<std::sync::atomic::AtomicBool>,
+    relay_lifecycle: CommandRelayLifecycle,
+    held_microphone_indices: Vec<usize>,
 }
 
 impl crate::AsyncOperatorFactory for DelayedCommandFactory {
@@ -54,6 +64,8 @@ impl crate::AsyncOperatorFactory for DelayedCommandFactory {
             barrier: self.barrier.lock().unwrap().take(),
             relay: None,
             joined: self.joined.clone(),
+            relay_lifecycle: self.relay_lifecycle,
+            held_microphone_indices: self.held_microphone_indices.clone(),
         }))
     }
 }
@@ -75,6 +87,21 @@ impl DelayedCommandWorker {
 }
 
 impl AsyncNode for DelayedCommandWorker {
+    fn retain_close_after_timeout(&self) -> bool {
+        self.worker.retain_close_after_timeout()
+    }
+
+    fn recover_after_timeout<'a>(
+        &'a mut self,
+    ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
+        match self.relay_lifecycle {
+            CommandRelayLifecycle::UntilClosed => self.worker.recover_after_timeout(),
+            CommandRelayLifecycle::EndAfterHeld => {
+                Box::pin(async { Ok(ProcessRecovery::Unsupported) })
+            }
+        }
+    }
+
     fn prepare<'a>(
         &'a mut self,
         cx: &'a AsyncOperatorPrepareContext,
@@ -85,16 +112,25 @@ impl AsyncNode for DelayedCommandWorker {
             let native = self.worker.sender.take().expect("prepared native sender");
             let (sender, receiver) = mpsc::sync_channel(1);
             self.worker.sender = Some(sender);
+            let relay_lifecycle = self.relay_lifecycle;
+            let held_microphone_indices = self.held_microphone_indices.clone();
             self.relay = Some(tokio::task::spawn_blocking(move || {
+                let mut microphone_index = 0;
                 while let Ok(command) = receiver.recv() {
-                    let held =
+                    let microphone =
                         matches!(&command, Command::Process { port, .. } if port == "microphone");
+                    let held = microphone && held_microphone_indices.contains(&microphone_index);
+                    if microphone {
+                        microphone_index += 1;
+                    }
                     if held {
                         let _ = barrier.entered.try_send(());
                         // A disconnected test guard also releases teardown on panic.
                         let _ = barrier.release.recv_timeout(Duration::from_secs(2));
                     }
-                    if native.send(command).is_err() || held {
+                    if native.send(command).is_err()
+                        || (held && relay_lifecycle == CommandRelayLifecycle::EndAfterHeld)
+                    {
                         break;
                     }
                 }
@@ -180,6 +216,8 @@ fn given_delayed_native_command_when_session_deadline_expires_then_application_c
                 release: barrier_release,
             })),
             joined: joined.clone(),
+            relay_lifecycle: CommandRelayLifecycle::EndAfterHeld,
+            held_microphone_indices: vec![0],
         });
     }
     let mut running = session.start().unwrap();
@@ -279,6 +317,556 @@ fn given_delayed_native_command_when_session_deadline_expires_then_application_c
     assert_eq!(stopped.output_frames_total, 1);
 }
 
+#[test]
+fn given_finite_native_overrun_when_recovery_finishes_then_microphone_resumes_before_stop_and_originals_continue(
+) {
+    assert_finite_native_recovery(&[4], Duration::from_millis(186));
+}
+
+#[test]
+fn given_repeated_finite_native_overruns_when_recovered_then_one_worker_resumes_each_generation() {
+    assert_finite_native_recovery(&[4, 12], Duration::from_millis(186));
+}
+
+#[test]
+fn given_350ms_finite_native_overrun_when_session_stays_active_then_microphone_resumes_on_same_worker(
+) {
+    assert_finite_native_recovery(&[4], Duration::from_millis(350));
+}
+
+fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
+    use crate::{AudioInputConfig, PlaybackReference, Session};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = SampleSpec::new(48_000, 1, SampleFormat::F32Interleaved);
+    let session = Session::builder()
+        .sample_spec(spec)
+        .recording_root(directory.path())
+        .build();
+    let history = session
+        .audio_history(crate::AudioHistoryConfig::default())
+        .unwrap();
+    let configuration = AudioInputConfig::new(spec, 16, 960).unwrap();
+    let mut microphone = session.audio_input(configuration).unwrap();
+    let mut application = session.audio_input(configuration).unwrap();
+    let microphone_id = microphone.source().source_id();
+    let application_id = application.source().source_id();
+    microphone.output().record("microphone-original").unwrap();
+    application.output().record("application").unwrap();
+    let processed = session
+        .echo_cancel(
+            microphone.output(),
+            PlaybackReference::rendered_audio(application.output()),
+        )
+        .unwrap();
+    processed.audio().record("microphone").unwrap();
+    processed.audio().retain_audio().unwrap();
+    let endpoint = session.polled_audio().unwrap();
+    microphone.output().send(endpoint).unwrap();
+    application.output().send(endpoint).unwrap();
+    processed.audio().send(endpoint).unwrap();
+    let observations = ObservationState::new(4);
+    let joined = Arc::new(AtomicBool::new(false));
+    let (entered, pending) = mpsc::sync_channel(1);
+    let (release, barrier_release) = mpsc::sync_channel(1);
+    {
+        let mut factories = session.operator_registrations.lock().unwrap();
+        let operator_id = factories[0].manifest().operator_id.clone();
+        let factory = crate::aec::AecOperatorFactory::new(
+            AecConfiguration::new(20, crate::aec::Channels::Mono),
+            operator_id,
+            observations.clone(),
+        )
+        .unwrap();
+        factories[0] = Arc::new(DelayedCommandFactory {
+            factory,
+            barrier: std::sync::Mutex::new(Some(CommandBarrier {
+                entered,
+                release: barrier_release,
+            })),
+            joined: joined.clone(),
+            relay_lifecycle: CommandRelayLifecycle::UntilClosed,
+            held_microphone_indices: held_indices.to_vec(),
+        });
+    }
+    let mut running = session.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut raw_frames_total = 0;
+    let mut application_frames_total = 0;
+    let mut processed_frames = Vec::new();
+    let mut derived_identity = None;
+    let mut resumed_while_active = false;
+    std::thread::scope(|scope| {
+        let delayed = scope.spawn(move || {
+            for _ in held_indices {
+                pending.recv_timeout(Duration::from_secs(2)).unwrap();
+                // Wall time held before native command delivery, not DSP CPU time.
+                std::thread::sleep(delay);
+                let _ = release.try_send(());
+            }
+        });
+        let mic = scope.spawn(move || {
+            for _ in 0..40 {
+                microphone.try_write(&[0.2; 960]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            microphone.close();
+        });
+        let app = scope.spawn(move || {
+            for _ in 0..40 {
+                application.try_write(&[0.1; 960]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            application.close();
+        });
+        while raw_frames_total < 40 || application_frames_total < 40 {
+            if let Ok(batch) = running.try_poll_audio() {
+                for index in 0..batch.len() {
+                    let frame = batch.frame(index).unwrap();
+                    if frame.lineage().source_id() == microphone_id {
+                        assert_eq!(frame.samples(), &[0.2; 960]);
+                        raw_frames_total += 1;
+                    } else if frame.lineage().source_id() == application_id {
+                        assert_eq!(frame.samples(), &[0.1; 960]);
+                        application_frames_total += 1;
+                    } else {
+                        assert_eq!(frame.lineage().stem_id(), processed.audio().id());
+                        let processing = frame.processing().unwrap();
+                        resumed_while_active |= processing.generation > 1
+                            && observations.snapshot().state == EchoCancellationState::Processing;
+                        assert_eq!(processing.input_source_id, microphone_id);
+                        let lineage = frame.lineage();
+                        let identity = (
+                            lineage.source_id(),
+                            lineage.source_generation,
+                            lineage.permission_epoch,
+                        );
+                        assert_eq!(*derived_identity.get_or_insert(identity), identity);
+                        processed_frames.push((
+                            frame.lineage().sequence_num,
+                            frame.lineage().discontinuity_epoch,
+                            processing.generation,
+                        ));
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "independent originals stopped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mic.join().unwrap();
+        app.join().unwrap();
+        delayed.join().unwrap();
+    });
+    assert!(
+        processed_frames
+            .iter()
+            .any(|(_, _, generation)| *generation > 1),
+        "microphone must resume through a new processing generation before Stop: {:?}",
+        observations.snapshot()
+    );
+    assert!(processed_frames
+        .windows(2)
+        .all(|pair| pair[0].0 < pair[1].0));
+    assert!(processed_frames.iter().any(|(_, epoch, _)| *epoch > 0));
+    let before_stop = observations.snapshot();
+    assert_eq!(
+        before_stop.interrupted_requests_total,
+        held_indices.len() as u64
+    );
+    assert_eq!(
+        before_stop.discarded_output_frames_total,
+        held_indices.len() as u64
+    );
+    assert_eq!(
+        before_stop.processing_generation,
+        1 + held_indices.len() as u64
+    );
+    assert!(resumed_while_active);
+    assert!(before_stop.last_error.is_none());
+    let history_deadline = Instant::now() + Duration::from_secs(1);
+    while history.observations().unwrap().received_buffers_total < processed_frames.len() as u64 {
+        assert!(
+            Instant::now() < history_deadline,
+            "processed history did not receive actual output"
+        );
+        std::thread::yield_now();
+    }
+    let retained = history
+        .stems()
+        .unwrap()
+        .into_iter()
+        .find(|stem| stem.stem_id == processed.audio().id())
+        .unwrap();
+    let identity = derived_identity.unwrap();
+    assert_eq!(
+        (
+            retained.source_id,
+            retained.source_generation,
+            retained.permission_epoch
+        ),
+        identity
+    );
+    assert_eq!(history.observations().unwrap().source_resets_total, 0);
+    assert!(history.observations().unwrap().discontinuities_total > 0);
+    let clip = history
+        .read_clip(
+            retained.stem_id,
+            crate::RecordingClipWindow::new(
+                retained.final_timestamp_ns - 10_000_000,
+                retained.final_timestamp_ns,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            clip.stem.source_id,
+            clip.stem.source_generation,
+            clip.stem.permission_epoch
+        ),
+        identity
+    );
+    assert_eq!(clip.sample_frames, 480);
+    assert!(matches!(
+        history.read_clip(
+            retained.stem_id,
+            crate::RecordingClipWindow::new(
+                retained.first_timestamp_ns,
+                retained.final_timestamp_ns
+            )
+            .unwrap()
+        ),
+        Err(crate::AudioHistoryError::MissingContext)
+    ));
+    eprintln!("controlled delay_ms={} interruptions={} generation={} raw_frames={} app_frames={} maximum_command_ns={}",
+        delay.as_millis(), before_stop.interrupted_requests_total, before_stop.processing_generation,
+        raw_frames_total, application_frames_total, before_stop.maximum_processing_duration_ns);
+    assert!(!joined.load(Ordering::Acquire));
+    let _ = running.stop();
+    assert!(joined.load(Ordering::Acquire));
+    let recording = running.recording_outcome().unwrap();
+    for (label, sample) in [("microphone-original", 0.2), ("application", 0.1)] {
+        let path = recording
+            .session_dir
+            .join("stems")
+            .join(format!("{label}.wav"));
+        let wav = hound::WavReader::open(path).unwrap();
+        assert_eq!(wav.duration(), 40 * 960);
+        assert!(wav
+            .into_samples::<f32>()
+            .all(|value| value.unwrap() == sample));
+    }
+    let manifest: serde_json::Value = serde_json::from_reader(
+        std::fs::File::open(recording.session_dir.join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let microphone = manifest["stems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stem| stem["label"] == "microphone")
+        .unwrap();
+    assert!(microphone["gap_ranges"]
+        .as_array()
+        .is_some_and(|gaps| !gaps.is_empty()));
+}
+
+#[test]
+fn given_unquiesced_native_command_when_stop_wait_expires_then_owner_is_retained_until_actual_join()
+{
+    assert_held_cleanup(false);
+}
+
+#[test]
+fn given_user_cancel_during_recovery_when_late_command_finishes_then_no_output_or_recovery_escapes()
+{
+    assert_held_cleanup(true);
+}
+
+fn assert_held_cleanup(cancel: bool) {
+    use crate::{AudioInputConfig, PlaybackReference, Session};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let session = Session::new();
+    let configuration = AudioInputConfig::new(
+        SampleSpec::new(48_000, 1, SampleFormat::F32Interleaved),
+        8,
+        960,
+    )
+    .unwrap();
+    let mut microphone = session.audio_input(configuration).unwrap();
+    let mut application = session.audio_input(configuration).unwrap();
+    let processed = session
+        .echo_cancel(
+            microphone.output(),
+            PlaybackReference::rendered_audio(application.output()),
+        )
+        .unwrap();
+    let endpoint = session.polled_audio().unwrap();
+    processed.audio().send(endpoint).unwrap();
+    application.output().send(endpoint).unwrap();
+    let observations = ObservationState::new(4);
+    let joined = Arc::new(AtomicBool::new(false));
+    let (entered, pending) = mpsc::sync_channel(1);
+    let (release, barrier_release) = mpsc::sync_channel(1);
+    {
+        let mut factories = session.operator_registrations.lock().unwrap();
+        let operator_id = factories[0].manifest().operator_id.clone();
+        let factory = crate::aec::AecOperatorFactory::new(
+            AecConfiguration::new(20, crate::aec::Channels::Mono),
+            operator_id,
+            observations.clone(),
+        )
+        .unwrap();
+        factories[0] = Arc::new(DelayedCommandFactory {
+            factory,
+            barrier: std::sync::Mutex::new(Some(CommandBarrier {
+                entered,
+                release: barrier_release,
+            })),
+            joined: joined.clone(),
+            relay_lifecycle: CommandRelayLifecycle::UntilClosed,
+            held_microphone_indices: vec![0],
+        });
+    }
+    let mut running = session.start().unwrap();
+    // Disconnect on unwind before RunningSession Drop waits for its native owner.
+    let release = release;
+    application.try_write(&[0.1; 960]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while observations.snapshot().reference_queue_depth_frames != 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    microphone.try_write(&[0.2; 960]).unwrap();
+    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    while observations.snapshot().interrupted_requests_total != 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    if !cancel {
+        // Recovery stays pending beyond another request interval on the same
+        // owner. This is not a test of forcibly terminating native DSP.
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    application.try_write(&[0.25; 960]).unwrap();
+    let mut continued = false;
+    while !continued {
+        if let Ok(batch) = running.try_poll_audio() {
+            for index in 0..batch.len() {
+                let frame = batch.frame(index).unwrap();
+                assert_eq!(
+                    frame.lineage().source_id(),
+                    application.source().source_id()
+                );
+                continued |= frame.samples() == [0.25; 960];
+            }
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    microphone.close();
+    application.close();
+    let stop_started = Instant::now();
+    let first = if cancel {
+        running.cancel().outcome()
+    } else {
+        running.stop().outcome()
+    };
+    assert!(!first.is_success());
+    assert!(stop_started.elapsed() < Duration::from_millis(800));
+    assert!(!joined.load(Ordering::Acquire));
+    assert!(
+        !running
+            .metrics_snapshot()
+            .unwrap()
+            .operator(0)
+            .unwrap()
+            .worker
+            .joined
+    );
+    release.try_send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !joined.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "retained owner did not actually join"
+        );
+        std::thread::yield_now();
+    }
+    loop {
+        let repeated = running.stop().outcome();
+        assert_eq!(
+            first, repeated,
+            "cleanup must not rewrite the failed Stop receipt"
+        );
+        if running
+            .metrics_snapshot()
+            .unwrap()
+            .operator(0)
+            .unwrap()
+            .worker
+            .joined
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "async cleanup did not actually join"
+        );
+        std::thread::yield_now();
+    }
+    assert!(running.try_poll_audio().is_err());
+    let final_observations = observations.snapshot();
+    assert_eq!(final_observations.processing_generation, 1);
+    assert_eq!(final_observations.discarded_output_frames_total, 1);
+    assert_eq!(final_observations.interrupted_requests_total, 1);
+    assert_eq!(
+        running
+            .metrics_snapshot()
+            .unwrap()
+            .operator(0)
+            .unwrap()
+            .worker
+            .cancellation_total,
+        1
+    );
+}
+
+#[test]
+fn given_late_generation_change_when_interrupted_then_only_consumed_recovery_acknowledgement_clears_state(
+) {
+    let state = ObservationState::new(4);
+    state.interrupt();
+    let mut late = state.snapshot();
+    late.processing_generation = 2;
+    late.state = EchoCancellationState::Processing;
+    state.update(late);
+    assert_eq!(state.snapshot().state, EchoCancellationState::Interrupted);
+    assert!(state.acknowledge_recovery(1).is_err());
+    state.acknowledge_recovery(2).unwrap();
+    assert_eq!(state.snapshot().state, EchoCancellationState::Reset);
+    let mut output = state.snapshot();
+    output.state = EchoCancellationState::Processing;
+    state.update(output);
+    assert_eq!(state.snapshot().state, EchoCancellationState::Processing);
+    assert_eq!(state.snapshot().interrupted_requests_total, 1);
+    state.fail("terminal fixture".into());
+    assert!(state.acknowledge_recovery(2).is_err());
+    assert_eq!(
+        state.snapshot().last_error.as_deref(),
+        Some("terminal fixture")
+    );
+}
+
+#[test]
+fn given_reference_only_interruption_when_microphone_sequences_remain_contiguous_then_reset_does_not_invent_pcm_loss(
+) {
+    let (mut processor, state, configuration, pool) = prepared_processor(20, false);
+    let first = initial_stamp();
+    processor
+        .accept(
+            "reference",
+            pcm_input(configuration, &pool, 20, first, false),
+        )
+        .unwrap();
+    let output = processor
+        .accept(
+            "microphone",
+            pcm_input(configuration, &pool, 10, first, false),
+        )
+        .unwrap();
+    let previous = output[0].lineage().unwrap();
+    drop(output);
+    state.interrupt();
+    let generation = processor.recover().unwrap();
+    assert_eq!(state.snapshot().state, EchoCancellationState::Interrupted);
+    state.acknowledge_recovery(generation).unwrap();
+    let next = InputStamp {
+        sequence: first.sequence + 1,
+        timestamp_ns: first.timestamp_ns + 200_000_000,
+        ..first
+    };
+    processor
+        .accept(
+            "reference",
+            pcm_input(configuration, &pool, 20, next, false),
+        )
+        .unwrap();
+    let output = processor
+        .accept(
+            "microphone",
+            pcm_input(configuration, &pool, 10, next, false),
+        )
+        .unwrap();
+    let resumed = output[0].lineage().unwrap();
+    assert_eq!(resumed.sequence_number(), previous.sequence_number() + 1);
+    assert_eq!(resumed.source_generation(), previous.source_generation());
+    assert_eq!(resumed.discontinuity_epoch(), first.epoch + 1);
+    assert_eq!(state.snapshot().discarded_output_frames_total, 0);
+    assert_eq!(state.snapshot().state, EchoCancellationState::Processing);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_full_native_queue_when_recovery_waits_for_finite_dequeue_then_same_owner_resets() {
+    let configuration = AecConfiguration::new(20, crate::aec::Channels::Mono);
+    let state = ObservationState::new(4);
+    let operator_id = OperatorId::new("io.pocketstation.test.full-recovery-queue.v1");
+    let mut worker = AecWorker::new(configuration, operator_id.clone(), state.clone());
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let (release, held) = mpsc::sync_channel(1);
+    let (ready, prepared) = oneshot::channel();
+    let native_state = state.clone();
+    worker.sender = Some(sender);
+    worker.task = Some(tokio::task::spawn_blocking(move || {
+        let mut engine = EchoProcessor::new(configuration, operator_id, native_state.clone());
+        engine.prepare().unwrap();
+        ready.send(()).unwrap();
+        // Hold before dequeue, so the original command occupies the only slot.
+        let _ = held.recv_timeout(Duration::from_secs(2));
+        run_commands(&mut engine, receiver, &native_state);
+        engine.stop();
+    }));
+    prepared.await.unwrap();
+    let pool = AudioBufferPool::new(2, configuration.frame_samples());
+    let expired = tokio::time::timeout(
+        Duration::from_millis(100),
+        worker.process_port(
+            "reference",
+            pcm_input(configuration, &pool, 20, initial_stamp(), false),
+        ),
+    )
+    .await;
+    assert!(expired.is_err());
+    assert_eq!(state.snapshot().interrupted_requests_total, 1);
+    let (reply, _response) = oneshot::channel();
+    assert!(matches!(
+        worker
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(Command::Recover { reply }),
+        Err(mpsc::TrySendError::Full(_))
+    ));
+    let (recovered, ()) = tokio::join!(worker.recover_after_timeout(), async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release.try_send(()).unwrap();
+    });
+    assert_eq!(recovered.unwrap(), ProcessRecovery::Resumed);
+    assert_eq!(state.snapshot().processing_generation, 2);
+    assert_eq!(state.snapshot().state, EchoCancellationState::Reset);
+    assert_eq!(state.snapshot().discarded_output_frames_total, 0);
+    assert_eq!(state.snapshot().discarded_reference_frames_total, 1);
+    eprintln!(
+        "full native queue recovered: generation={} maximum_command_ns={}",
+        state.snapshot().processing_generation,
+        state.snapshot().maximum_processing_duration_ns
+    );
+    worker.stop().await.unwrap();
+    assert!(worker.task.is_none());
+}
+
 #[tokio::test]
 async fn given_waiting_native_reply_when_future_is_cancelled_then_interruption_is_observable() {
     let state = ObservationState::new(4);
@@ -308,7 +896,8 @@ fn given_completed_reply_when_await_guard_drops_then_it_does_not_report_cancella
 }
 
 #[test]
-fn given_abandoned_reply_when_native_command_finishes_then_outputs_are_counted_and_worker_stops() {
+fn given_abandoned_reply_when_native_command_finishes_then_outputs_are_counted_and_processing_cannot_continue(
+) {
     for flush in [false, true] {
         let (mut processor, state, configuration, pool) = prepared_processor(20, false);
         let stamp = initial_stamp();
@@ -347,7 +936,11 @@ fn given_abandoned_reply_when_native_command_finishes_then_outputs_are_counted_a
                 submitted_at,
             }
         };
-        assert!(!execute_command(&mut processor, command, &state));
+        let outcome = execute_command(&mut processor, command, &state);
+        assert!(matches!(
+            (flush, outcome),
+            (true, CommandOutcome::Stop) | (false, CommandOutcome::Interrupted)
+        ));
         processor.stop();
         let observed = state.snapshot();
         assert_eq!(observed.state, EchoCancellationState::Interrupted);
@@ -376,15 +969,18 @@ fn given_delivered_native_reply_when_command_finishes_then_output_is_not_discard
         )
         .unwrap();
     let (reply, mut response) = oneshot::channel();
-    assert!(execute_command(
-        &mut processor,
-        Command::Process {
-            port: "microphone".into(),
-            input: Box::new(pcm_input(configuration, &pool, 10, stamp, false)),
-            reply,
-            submitted_at: Instant::now(),
-        },
-        &state,
+    assert!(matches!(
+        execute_command(
+            &mut processor,
+            Command::Process {
+                port: "microphone".into(),
+                input: Box::new(pcm_input(configuration, &pool, 10, stamp, false)),
+                reply,
+                submitted_at: Instant::now(),
+            },
+            &state,
+        ),
+        CommandOutcome::Continue
     ));
     assert_eq!(response.try_recv().unwrap().into_result().unwrap().len(), 1);
     processor.stop();
@@ -407,15 +1003,18 @@ fn given_enqueued_reply_when_receiver_drops_before_poll_then_late_stop_retains_d
         .unwrap();
     let (reply, response) = oneshot::channel();
     let pending = PendingResponse::new(state.clone());
-    assert!(execute_command(
-        &mut processor,
-        Command::Process {
-            port: "microphone".into(),
-            input: Box::new(pcm_input(configuration, &pool, 10, stamp, true)),
-            reply,
-            submitted_at: Instant::now(),
-        },
-        &state
+    assert!(matches!(
+        execute_command(
+            &mut processor,
+            Command::Process {
+                port: "microphone".into(),
+                input: Box::new(pcm_input(configuration, &pool, 10, stamp, true)),
+                reply,
+                submitted_at: Instant::now(),
+            },
+            &state
+        ),
+        CommandOutcome::Continue
     ));
     assert_eq!(state.snapshot().discarded_output_frames_total, 0);
     drop(response);

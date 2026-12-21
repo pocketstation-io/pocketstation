@@ -1,9 +1,10 @@
 use super::{processor::EchoProcessor, AecConfiguration, ObservationState};
 use crate::{
-    AsyncNode, AsyncNodeFuture, AsyncOperatorPrepareContext, NodeError, OperatorId, SignalEnvelope,
+    AsyncNode, AsyncNodeFuture, AsyncOperatorPrepareContext, NodeError, OperatorId,
+    ProcessRecovery, SignalEnvelope,
 };
 use std::sync::mpsc::{self, SyncSender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -36,6 +37,9 @@ impl Drop for CommandReply {
 }
 
 enum Command {
+    Recover {
+        reply: oneshot::Sender<Result<u64, NodeError>>,
+    },
     Process {
         port: String,
         input: Box<SignalEnvelope>,
@@ -48,24 +52,44 @@ enum Command {
     },
 }
 
-/// Returns false once processing failed or its result has no recipient. A late
-/// native completion must not silently discard audio and continue adaptation.
+enum CommandOutcome {
+    Continue,
+    Interrupted,
+    Stop,
+}
+
+/// A late process result requires an acknowledged reset before further input.
 fn execute_command(
     engine: &mut EchoProcessor,
     command: Command,
     observations: &ObservationState,
-) -> bool {
-    let (result, reply, submitted_at) = match command {
+) -> CommandOutcome {
+    let (result, reply, submitted_at, process) = match command {
+        Command::Recover { reply } => {
+            if reply.is_closed() {
+                return CommandOutcome::Stop;
+            }
+            let result = engine.recover();
+            if let Err(error) = &result {
+                engine.fail(error);
+            }
+            let failed = result.is_err();
+            return if reply.send(result).is_ok() && !failed {
+                CommandOutcome::Continue
+            } else {
+                CommandOutcome::Stop
+            };
+        }
         Command::Process {
             port,
             input,
             reply,
             submitted_at,
-        } => (engine.accept(&port, *input), reply, submitted_at),
+        } => (engine.accept(&port, *input), reply, submitted_at, true),
         Command::Flush {
             reply,
             submitted_at,
-        } => (engine.flush(), reply, submitted_at),
+        } => (engine.flush(), reply, submitted_at, false),
     };
     if let Err(error) = &result {
         engine.fail(error);
@@ -78,10 +102,33 @@ fn execute_command(
         consumed: false,
     };
     match reply.send(response) {
-        Ok(()) => !failed,
+        Ok(()) if !failed => CommandOutcome::Continue,
+        Ok(()) => CommandOutcome::Stop,
         Err(response) => {
             drop(response);
-            false
+            if process && !failed {
+                CommandOutcome::Interrupted
+            } else {
+                CommandOutcome::Stop
+            }
+        }
+    }
+}
+
+fn run_commands(
+    engine: &mut EchoProcessor,
+    receiver: mpsc::Receiver<Command>,
+    observations: &ObservationState,
+) {
+    let mut interrupted = false;
+    while let Ok(command) = receiver.recv() {
+        if interrupted && !matches!(command, Command::Recover { .. }) {
+            break;
+        }
+        match execute_command(engine, command, observations) {
+            CommandOutcome::Continue => interrupted = false,
+            CommandOutcome::Interrupted => interrupted = true,
+            CommandOutcome::Stop => break,
         }
     }
 }
@@ -154,18 +201,24 @@ impl AecWorker {
         // Closing the queue also works after failure or a cancelled response.
         // No stop message can be stranded behind a full command queue.
         self.sender.take();
-        if let Some(task) = self.task.take() {
+        if let Some(task) = self.task.as_mut() {
             if let Err(error) = task.await {
+                self.task.take();
                 let message = format!("AEC native worker failed: {error}");
                 self.observations.fail(message.clone());
                 return Err(NodeError::Process(message));
             }
+            self.task.take();
         }
         Ok(())
     }
 }
 
 impl AsyncNode for AecWorker {
+    fn retain_close_after_timeout(&self) -> bool {
+        true
+    }
+
     fn prepare<'a>(
         &'a mut self,
         cx: &'a AsyncOperatorPrepareContext,
@@ -195,11 +248,7 @@ impl AsyncNode for AecWorker {
                     engine.stop();
                     return;
                 }
-                while let Ok(command) = receiver.recv() {
-                    if !execute_command(&mut engine, command, &observations) {
-                        break;
-                    }
-                }
+                run_commands(&mut engine, receiver, &observations);
                 engine.stop();
             });
             self.sender = Some(sender);
@@ -267,6 +316,37 @@ impl AsyncNode for AecWorker {
                 .and_then(CommandReply::into_result);
             pending.complete(&result);
             result
+        })
+    }
+
+    fn recover_after_timeout<'a>(
+        &'a mut self,
+    ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
+        Box::pin(async move {
+            let (reply, response) = oneshot::channel();
+            let mut command = Command::Recover { reply };
+            loop {
+                let sender = self
+                    .sender
+                    .as_ref()
+                    .ok_or_else(|| NodeError::Process("AEC worker is stopped".into()))?;
+                match sender.try_send(command) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(pending)) => command = pending,
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return Err(NodeError::Process("AEC recovery worker is stopped".into()));
+                    }
+                }
+                // The expired command may still occupy the one queue slot if
+                // its native owner has not been scheduled. Keep only this same
+                // control command; yield without blocking or spawning a sender.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let generation = response
+                .await
+                .map_err(|_| NodeError::Process("AEC recovery response lost".into()))??;
+            self.observations.acknowledge_recovery(generation)?;
+            Ok(ProcessRecovery::Resumed)
         })
     }
 
