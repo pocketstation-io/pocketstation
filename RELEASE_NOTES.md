@@ -4,6 +4,23 @@ This page covers user-visible changes in the PocketStation 1.x release line.
 
 ## Unreleased
 
+## 1.1.22 — 2026-12-22
+
+Optional AEC continues handling the selected playback reference when an
+established microphone pauses and its reference queue fills. Microphone
+processing can resume on the same source when input returns, instead of failing
+with an unmatched-input capacity error after a finite processing delay.
+
+The 80 ms holding limit and 100 ms processing deadline remain unchanged;
+20 ms input uses four queue frames. Actual source gaps, discarded frames and
+cleanup observations remain visible. This change does not synthesize microphone
+audio, substitute raw output or override source permissions and cancellation.
+Missing reference and a native call that never returns retain their existing
+failure limits.
+
+Public APIs, the C ABI and default features are unchanged. Upgrade with
+`cargo add pocketstation@=1.1.22`.
+
 ## 1.1.21 — 2026-12-21
 
 Optional AEC processing now recovers after a finite command overrun. The same
