@@ -263,6 +263,18 @@ invent missing PCM. Cancellation, source replacement during recovery and revoked
 input processing admission prevent resumption. Core never opens another source,
 substitutes raw microphone output or starts a replacement native worker.
 
+An established microphone may pause while its authorized render reference
+continues. When no microphone block is waiting, a full reference queue feeds its
+oldest actual render block to the same engine before retaining the next one.
+The 80 ms holding limit (four frames for 20 ms input) is unchanged; this
+consumes real reference, not synthetic microphone output. A resumed microphone's
+actual sequence or cadence interruption still resets pairing/tail context,
+advances processing continuity and retains discarded-frame and source-gap facts.
+A source, clock or permission change is not authorized by this behavior. Missing
+reference still fails once the microphone holding limit is reached; this does
+not promise recovery from every input interruption or from a native call that
+never returns.
+
 Preparation establishes the native capture and render formats, then clears its
 initialization audio before accepting actual input. Initialization samples never
 enter source counts or output audio. `Session.stop()` closes AudioInput admission,

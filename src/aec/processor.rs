@@ -221,12 +221,12 @@ impl EchoProcessor {
             }
         }
         self.previous[index] = Some((lineage, timing));
-        // Render can start before capture. Feed real pre-roll to the engine
-        // before its 80 ms queue fills; the microphone holding limit must
-        // not turn an independently opening microphone into terminal failure.
-        // Keep ordinary pairing and the existing queue capacity unchanged.
+        // Render remains independent when capture has not opened or pauses.
+        // Feed each real oldest render block before its 80 ms queue fills
+        // while no microphone is waiting. Keep ordinary pairing and the
+        // existing queue capacity unchanged; never invent microphone output.
         if index == 1
-            && self.previous[0].is_none()
+            && self.microphone.is_empty()
             && self.reference.len() == self.configuration.capacity_frames()
         {
             let reference = self
