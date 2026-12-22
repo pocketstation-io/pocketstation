@@ -14,7 +14,7 @@ Actual missing audio is still reported; a reference-only interruption does not
 invent a microphone gap.
 
 Stop and cancellation retain ownership of pending native cleanup. Generic
-operators keep their existing failure policy and bounded close behavior. A truly
+operators keep their existing failure policy and close timeout. A truly
 blocked in-process native call can still make Drop wait; retain the Session
 owner when cleanup is uncertain.
 
