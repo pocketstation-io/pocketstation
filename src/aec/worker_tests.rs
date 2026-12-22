@@ -9,12 +9,22 @@ use std::time::Duration;
 
 // This fixture delays delivery to the real native worker. It neither replaces
 // APM nor changes Session's production manifest, timeout or cancellation policy.
+#[derive(Default)]
+struct InputGapObservation {
+    recovery_acknowledged: std::sync::atomic::AtomicBool,
+    post_recovery_microphone: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
+    last_timestamp_ns: std::sync::atomic::AtomicU64,
+}
+
 struct DelayedCommandFactory {
     factory: crate::aec::AecOperatorFactory,
     barrier: std::sync::Mutex<Option<CommandBarrier>>,
     joined: Arc<std::sync::atomic::AtomicBool>,
     relay_lifecycle: CommandRelayLifecycle,
     held_microphone_indices: Vec<usize>,
+    omitted_microphone_indices: Vec<usize>,
+    input_gap: Arc<InputGapObservation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +45,8 @@ struct DelayedCommandWorker {
     joined: Arc<std::sync::atomic::AtomicBool>,
     relay_lifecycle: CommandRelayLifecycle,
     held_microphone_indices: Vec<usize>,
+    omitted_microphone_indices: Vec<usize>,
+    input_gap: Arc<InputGapObservation>,
 }
 
 impl crate::AsyncOperatorFactory for DelayedCommandFactory {
@@ -66,6 +78,8 @@ impl crate::AsyncOperatorFactory for DelayedCommandFactory {
             joined: self.joined.clone(),
             relay_lifecycle: self.relay_lifecycle,
             held_microphone_indices: self.held_microphone_indices.clone(),
+            omitted_microphone_indices: self.omitted_microphone_indices.clone(),
+            input_gap: self.input_gap.clone(),
         }))
     }
 }
@@ -95,7 +109,18 @@ impl AsyncNode for DelayedCommandWorker {
         &'a mut self,
     ) -> AsyncNodeFuture<'a, Result<ProcessRecovery, NodeError>> {
         match self.relay_lifecycle {
-            CommandRelayLifecycle::UntilClosed => self.worker.recover_after_timeout(),
+            CommandRelayLifecycle::UntilClosed => {
+                let input_gap = self.input_gap.clone();
+                Box::pin(async move {
+                    let recovered = self.worker.recover_after_timeout().await?;
+                    if matches!(recovered, ProcessRecovery::Resumed) {
+                        input_gap
+                            .recovery_acknowledged
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(recovered)
+                })
+            }
             CommandRelayLifecycle::EndAfterHeld => {
                 Box::pin(async { Ok(ProcessRecovery::Unsupported) })
             }
@@ -114,14 +139,48 @@ impl AsyncNode for DelayedCommandWorker {
             self.worker.sender = Some(sender);
             let relay_lifecycle = self.relay_lifecycle;
             let held_microphone_indices = self.held_microphone_indices.clone();
+            let omitted_microphone_indices = self.omitted_microphone_indices.clone();
+            let input_gap = self.input_gap.clone();
+            let observations = self.worker.observations.clone();
             self.relay = Some(tokio::task::spawn_blocking(move || {
                 let mut microphone_index = 0;
                 while let Ok(command) = receiver.recv() {
                     let microphone =
                         matches!(&command, Command::Process { port, .. } if port == "microphone");
                     let held = microphone && held_microphone_indices.contains(&microphone_index);
+                    let post_recovery_index = (microphone
+                        && input_gap
+                            .recovery_acknowledged
+                            .load(std::sync::atomic::Ordering::Acquire))
+                    .then(|| {
+                        input_gap
+                            .post_recovery_microphone
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    });
+                    let omitted = post_recovery_index
+                        .is_some_and(|index| omitted_microphone_indices.contains(&index));
                     if microphone {
                         microphone_index += 1;
+                    }
+                    if omitted {
+                        // Test transport input gap: preserve every surviving
+                        // envelope's real source timestamp/sequence and leave
+                        // the independent original recording branch untouched.
+                        if let Command::Process { input, reply, .. } = command {
+                            input_gap
+                                .count
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            input_gap.last_timestamp_ns.store(
+                                input.timing().source_timestamp_ns().unwrap(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            let _ = reply.send(CommandReply {
+                                result: Ok(Vec::new()),
+                                observations: observations.clone(),
+                                consumed: false,
+                            });
+                        }
+                        continue;
                     }
                     if held {
                         let _ = barrier.entered.try_send(());
@@ -218,6 +277,8 @@ fn given_delayed_native_command_when_session_deadline_expires_then_application_c
             joined: joined.clone(),
             relay_lifecycle: CommandRelayLifecycle::EndAfterHeld,
             held_microphone_indices: vec![0],
+            omitted_microphone_indices: Vec::new(),
+            input_gap: Arc::new(InputGapObservation::default()),
         });
     }
     let mut running = session.start().unwrap();
@@ -334,7 +395,28 @@ fn given_350ms_finite_native_overrun_when_session_stays_active_then_microphone_r
     assert_finite_native_recovery(&[4], Duration::from_millis(350));
 }
 
+#[test]
+fn given_native_overrun_and_microphone_input_gap_when_reference_continues_then_session_resumes() {
+    // After the recovery acknowledgement and two fresh microphone commands,
+    // omit ten actual20ms deliveries: a200ms gap at the native input, not a
+    // sleep on AudioInput's sample-driven source clock.
+    // APM and public Session routing remain real; only transport is controlled.
+    assert_finite_native_recovery_with_gap(
+        &[4],
+        Duration::from_millis(350),
+        &(2..12).collect::<Vec<_>>(),
+    );
+}
+
 fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
+    assert_finite_native_recovery_with_gap(held_indices, delay, &[]);
+}
+
+fn assert_finite_native_recovery_with_gap(
+    held_indices: &[usize],
+    delay: Duration,
+    omitted_microphone_indices: &[usize],
+) {
     use crate::{AudioInputConfig, PlaybackReference, Session};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
@@ -369,6 +451,7 @@ fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
     processed.audio().send(endpoint).unwrap();
     let observations = ObservationState::new(4);
     let joined = Arc::new(AtomicBool::new(false));
+    let input_gap = Arc::new(InputGapObservation::default());
     let (entered, pending) = mpsc::sync_channel(1);
     let (release, barrier_release) = mpsc::sync_channel(1);
     {
@@ -389,6 +472,8 @@ fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
             joined: joined.clone(),
             relay_lifecycle: CommandRelayLifecycle::UntilClosed,
             held_microphone_indices: held_indices.to_vec(),
+            omitted_microphone_indices: omitted_microphone_indices.to_vec(),
+            input_gap: input_gap.clone(),
         });
     }
     let mut running = session.start().unwrap();
@@ -398,6 +483,7 @@ fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
     let mut processed_frames = Vec::new();
     let mut derived_identity = None;
     let mut resumed_while_active = false;
+    let mut latest_processed_input_ns = 0;
     std::thread::scope(|scope| {
         let delayed = scope.spawn(move || {
             for _ in held_indices {
@@ -434,6 +520,8 @@ fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
                     } else {
                         assert_eq!(frame.lineage().stem_id(), processed.audio().id());
                         let processing = frame.processing().unwrap();
+                        latest_processed_input_ns =
+                            latest_processed_input_ns.max(processing.input_timestamp_ns);
                         resumed_while_active |= processing.generation > 1
                             && observations.snapshot().state == EchoCancellationState::Processing;
                         assert_eq!(processing.input_source_id, microphone_id);
@@ -479,10 +567,30 @@ fn assert_finite_native_recovery(held_indices: &[usize], delay: Duration) {
         before_stop.discarded_output_frames_total,
         held_indices.len() as u64
     );
-    assert_eq!(
-        before_stop.processing_generation,
-        1 + held_indices.len() as u64
+    assert!(
+        before_stop.last_error.is_none(),
+        "native input gap became terminal: {:?}",
+        before_stop
     );
+    if !omitted_microphone_indices.is_empty() {
+        assert_eq!(
+            input_gap.count.load(Ordering::Acquire),
+            omitted_microphone_indices.len(),
+            "declared input gap must actually occur"
+        );
+        assert!(
+            latest_processed_input_ns > input_gap.last_timestamp_ns.load(Ordering::Acquire),
+            "processed microphone did not resume after input gap: {:?}",
+            before_stop
+        );
+        assert!(before_stop.maximum_cadence_error_ns > 80_000_000);
+        assert!(before_stop.processing_generation > 1 + held_indices.len() as u64);
+    } else {
+        assert_eq!(
+            before_stop.processing_generation,
+            1 + held_indices.len() as u64
+        );
+    }
     assert!(resumed_while_active);
     assert!(before_stop.last_error.is_none());
     let history_deadline = Instant::now() + Duration::from_secs(1);
@@ -628,6 +736,8 @@ fn assert_held_cleanup(cancel: bool) {
             joined: joined.clone(),
             relay_lifecycle: CommandRelayLifecycle::UntilClosed,
             held_microphone_indices: vec![0],
+            omitted_microphone_indices: Vec::new(),
+            input_gap: Arc::new(InputGapObservation::default()),
         });
     }
     let mut running = session.start().unwrap();
@@ -1026,6 +1136,57 @@ fn given_enqueued_reply_when_receiver_drops_before_poll_then_late_stop_retains_d
     assert_eq!(observed.discarded_output_frames_total, 1);
     assert_eq!(observed.interrupted_requests_total, 1);
     assert!(observed.last_error.is_none());
+}
+
+#[test]
+fn given_warm_microphone_input_gap_when_reference_exceeds_pending_bound_then_real_processor_resumes(
+) {
+    let (mut processor, state, configuration, _) = prepared_processor(20, false);
+    let pool = AudioBufferPool::new(16, configuration.frame_samples());
+    let first = initial_stamp();
+    let mut delivered_frames = 0;
+    for index in 0..16 {
+        let stamp = InputStamp {
+            sequence: first.sequence + index,
+            timestamp_ns: first.timestamp_ns + index * 20_000_000,
+            ..first
+        };
+        let reference = processor.accept(
+            "reference",
+            pcm_input(configuration, &pool, 20, stamp, false),
+        );
+        let reference = reference.unwrap_or_else(|error| {
+            panic!(
+                "real reference input {index} became terminal: {error:?}; observed={:?}",
+                state.snapshot()
+            )
+        });
+        delivered_frames += reference.len();
+        if !(4..10).contains(&index) {
+            let output = processor
+                .accept(
+                    "microphone",
+                    pcm_input(configuration, &pool, 10, stamp, false),
+                )
+                .unwrap();
+            // The first resumed output may emerge on the next reference call.
+            // Count actual returned frames across both ports, not a DSP counter.
+            delivered_frames += output.len();
+        }
+    }
+    let observed = state.snapshot();
+    assert_eq!(observed.processed_microphone_frames_total, 10);
+    assert_eq!(observed.output_frames_total, 10);
+    assert_eq!(delivered_frames, 10);
+    assert_eq!(
+        observed.analyzed_reference_frames_total + observed.discarded_reference_frames_total,
+        16
+    );
+    assert!(observed.discarded_reference_frames_total > 0);
+    assert!(observed.maximum_cadence_error_ns > 80_000_000);
+    assert!(observed.processing_generation > 1);
+    assert!(observed.last_error.is_none());
+    processor.stop();
 }
 
 #[derive(Clone, Copy)]
