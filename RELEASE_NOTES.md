@@ -4,6 +4,23 @@ This page covers user-visible changes in the PocketStation 1.x release line.
 
 ## Unreleased
 
+## 1.1.21 — 2026-12-21
+
+Optional AEC processing now recovers after a finite command overrun. The same
+native worker discards the expired result, resets interrupted processing and
+resumes the processed microphone after the reset acknowledgement. The 100 ms
+processing deadline, selected sources and permission fences remain enforced.
+Actual missing audio is still reported; a reference-only interruption does not
+invent a microphone gap.
+
+Stop and cancellation retain ownership of pending native cleanup. Generic
+operators keep their existing failure policy and bounded close behavior. A truly
+blocked in-process native call can still make Drop wait; retain the Session
+owner when cleanup is uncertain.
+
+Rust recovery hooks are additive; rebuild Rust consumers. The C ABI and default
+feature selection are unchanged. Upgrade with `cargo add pocketstation@=1.1.21`.
+
 ## 1.1.20 — 2026-12-16
 
 Microphone input on macOS now drains every accepted packet without requiring
